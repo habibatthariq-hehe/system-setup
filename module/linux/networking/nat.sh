@@ -26,9 +26,10 @@
 #   * All persistence artifacts are fully removed by --rollback.
 #
 # Usage:
-#   sudo bash nat.sh             interactive setup
+#   sudo bash nat.sh             interactive main menu
 #   sudo bash nat.sh --rollback  undo all changes recorded by this script
 #   sudo bash nat.sh --status    show current NAT rules for this tool
+#   sudo bash nat.sh --help      show usage
 # ==============================================================================
 
 set -o pipefail
@@ -78,6 +79,20 @@ log_success() { echo -e "  ${GREEN}${BOLD}[OK]${RESET}      $1"; }
 log_warn()    { echo -e "  ${YELLOW}${BOLD}[WARN]${RESET}    $1"; }
 log_error()   { echo -e "  ${RED}${BOLD}[ERROR]${RESET}   $1"; }
 
+print_usage() {
+    cat <<USAGE
+Usage: sudo bash $0 [options]
+
+Options:
+  (no options)     Interactive main menu (setup wizard, status, rollback)
+  --rollback       Undo all changes recorded in $MANIFEST, then exit
+  --status         Show NAT rules currently applied by this tool
+  --help, -h       Show this help and exit
+
+Root is required for --rollback, --status and the interactive wizard.
+USAGE
+}
+
 is_cancel() { [[ "$1" =~ ^(c|cancel|C|CANCEL|q|quit|Q|QUIT)$ ]]; }
 
 # ask VAR PROMPT - guarded read used for every wizard prompt.
@@ -92,6 +107,11 @@ ask() {
         log_warn "Input closed (EOF) - aborting safely."
         exit 1
     fi
+}
+
+pause_menu() {
+    echo ""
+    read -r -p "  Press [Enter] to return to the main menu..." _ || true
 }
 
 # ----------------------------- Root check -------------------------------------
@@ -129,17 +149,35 @@ backup_file_once() {
 }
 
 restore_backed_up_files() {
-    local entry action file backup
-    grep -E '^(file_backup|conf_backup)\|' "$MANIFEST" 2>/dev/null | while IFS= read -r entry; do
+    # Runs in the current shell (process substitution, not a pipeline) so
+    # failures are visible to the caller. The destination parent is
+    # recreated first: remove_persistence may have rmdir'd it (e.g.
+    # /etc/nat-tool) after deleting the generated file.
+    local entry action file backup failures=0
+    while IFS= read -r entry; do
         action="${entry%%|*}"
         file="${entry#*|}"
         backup="$BACKUP_DIR/$(basename "$file").bak"
         if [ -f "$backup" ]; then
-            cp -p "$backup" "$file" && log_success "Restored $file from backup"
+            if ! mkdir -p "$(dirname "$file")"; then
+                log_error "FAILED to create directory for $file"
+                failures=$((failures+1))
+            elif cp -p "$backup" "$file"; then
+                log_success "Restored $file from backup"
+            else
+                log_error "FAILED to restore $file from $backup"
+                failures=$((failures+1))
+            fi
         else
-            rm -f "$file" && log_success "Removed generated $file"
+            if rm -f "$file"; then
+                log_success "Removed generated $file"
+            else
+                log_error "FAILED to remove generated $file"
+                failures=$((failures+1))
+            fi
         fi
-    done
+    done < <(grep -E '^(file_backup|conf_backup)\|' "$MANIFEST" 2>/dev/null)
+    [ "$failures" -eq 0 ]
 }
 
 restore_file_backup() {
@@ -156,30 +194,96 @@ do_rollback() {
     print_banner
     if [ ! -s "$MANIFEST" ]; then
         log_warn "Nothing recorded in $MANIFEST - nothing to roll back."
-        exit 0
+        return 0
     fi
     log_info "Rolling back NAT changes (reverse order)..."
 
-    tac "$MANIFEST" | while IFS= read -r entry; do
+    # Process entries in the current shell (reverse iteration over a
+    # snapshot array) so failures can be tracked. The manifest is only
+    # truncated when EVERY item was undone; on any failure it is kept
+    # intact so --rollback can simply be retried (all undo steps are
+    # idempotent: already-absent tables/rules are treated as done).
+    local -a entries=()
+    local entry line
+    while IFS= read -r line || [ -n "$line" ]; do
+        [ -n "$line" ] && entries+=("$line")
+        line=""
+    done < "$MANIFEST"
+
+    local failures=0
+    local i action value
+    for (( i=${#entries[@]}-1; i>=0; i-- )); do
+        entry="${entries[i]}"
         action="${entry%%|*}"; value="${entry#*|}"
         case "$action" in
             nft_table)
-                nft delete table ip nat_tool 2>/dev/null \
-                    && log_success "Removed nftables table 'nat_tool'" ;;
+                if nft list table ip nat_tool >/dev/null 2>&1; then
+                    if nft delete table ip nat_tool >/dev/null 2>&1; then
+                        log_success "Removed nftables table 'nat_tool'"
+                    else
+                        log_error "FAILED to remove nftables table 'nat_tool'"
+                        failures=$((failures+1))
+                    fi
+                else
+                    log_info "nftables table 'nat_tool' already absent."
+                fi ;;
             ipt_rule)
-                # value = full iptables args, delete the exact rule
-                iptables $value 2>/dev/null && log_success "Reverted iptables: $value" ;;
+                # value = full iptables args (with -D), delete the exact rule.
+                # If the rule is already gone that is success, not failure.
+                # shellcheck disable=SC2086 # word splitting of recorded args is intended
+                local -a rule_parts=($value) check_parts=() replaced=0 tok
+                for tok in "${rule_parts[@]}"; do
+                    if [ "$tok" = "-D" ] && [ "$replaced" -eq 0 ]; then
+                        check_parts+=("-C"); replaced=1
+                    else
+                        check_parts+=("$tok")
+                    fi
+                done
+                if [ "$replaced" -eq 0 ]; then
+                    log_error "FAILED to revert iptables rule (no -D in record): $value"
+                    failures=$((failures+1))
+                elif ! iptables "${check_parts[@]}" >/dev/null 2>&1; then
+                    log_info "iptables rule already absent: $value"
+                # shellcheck disable=SC2086 # word splitting of recorded args is intended
+                elif iptables $value >/dev/null 2>&1; then
+                    log_success "Reverted iptables: $value"
+                else
+                    log_error "FAILED to revert iptables rule: $value"
+                    failures=$((failures+1))
+                fi ;;
             sysctl_forward)
                 # value = previous value (0 or 1); restore it
                 if [ -n "$value" ]; then
-                    sysctl -w net.ipv4.ip_forward="$value" >/dev/null \
-                        && log_success "Restored ip_forward=$value"
+                    if sysctl -w net.ipv4.ip_forward="$value" >/dev/null 2>&1; then
+                        log_success "Restored ip_forward=$value"
+                    else
+                        log_error "FAILED to restore ip_forward=$value"
+                        failures=$((failures+1))
+                    fi
                 else
-                    # was not settable file before -> remove our override
+                    # previous value unreadable -> remove our override
                     sed -i '/nat-tool:/d' /etc/sysctl.conf 2>/dev/null
-                    sysctl -w net.ipv4.ip_forward=0 >/dev/null
-                    log_success "Disabled ip_forward (was off)"
+                    if sysctl -w net.ipv4.ip_forward=0 >/dev/null 2>&1; then
+                        log_success "Disabled ip_forward (was off)"
+                    else
+                        log_error "FAILED to disable ip_forward"
+                        failures=$((failures+1))
+                    fi
                 fi ;;
+            nft_service_was_disabled)
+                # persist_nft enabled nftables.service; it was disabled
+                # before nat-tool ran, so disable it again.
+                if command -v systemctl >/dev/null 2>&1; then
+                    if systemctl disable nftables >/dev/null 2>&1; then
+                        log_success "Disabled nftables.service (was disabled before nat-tool)"
+                    else
+                        log_error "FAILED to disable nftables.service"
+                        failures=$((failures+1))
+                    fi
+                fi ;;
+            nft_service_was_enabled)
+                # Service was already enabled before nat-tool; leave it.
+                ;;
             sysctl_persist)
                 # Kept only for compatibility with manifests from older versions.
                 # Do not remove broad ip_forward entries owned by other tools.
@@ -193,14 +297,22 @@ do_rollback() {
         esac
     done
 
-    remove_persistence
-    restore_backed_up_files
+    if ! remove_persistence; then
+        failures=$((failures+1))
+    fi
+    if ! restore_backed_up_files; then
+        failures=$((failures+1))
+    fi
     command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload >/dev/null 2>&1 || true
 
-    : > "$MANIFEST"
     print_separator
-    log_success "Rollback complete."
-    exit 0
+    if [ "$failures" -eq 0 ]; then
+        : > "$MANIFEST"
+        log_success "Rollback complete."
+        return 0
+    fi
+    log_error "Rollback INCOMPLETE: $failures step(s) failed (see above). Manifest retained at $MANIFEST - fix the cause and re-run --rollback."
+    return 1
 }
 
 # NOTE: no early dispatch here. do_rollback calls remove_persistence which is
@@ -298,6 +410,15 @@ subnet_of() {
     ip -4 addr show "$1" 2>/dev/null | awk '/inet /{print $2; exit}'
 }
 
+# ALL IPv4 CIDRs of an interface, space-separated (one per line in ip
+# output; secondary addresses included). Used by the iptables backend,
+# whose MASQUERADE rules are source-restricted per subnet - with only
+# the first CIDR, traffic from secondary subnets on the same interface
+# would not be masqueraded. Empty output if the interface has no IPv4.
+subnets_of() {
+    ip -4 -o addr show "$1" 2>/dev/null | awk '{print $4}' | tr '\n' ' '
+}
+
 pick_wan() {
     local -a ifaces
     mapfile -t ifaces < <(list_interfaces)
@@ -336,7 +457,7 @@ choose_interface() {
         ask sel "  Select ${role} interface [1-${#ifaces[@]}] (or 'c' to cancel): "
         is_cancel "$sel" && return 1
         if [[ "$sel" =~ ^[0-9]+$ ]] && [ "$sel" -ge 1 ] && [ "$sel" -le "${#ifaces[@]}" ]; then
-            IFS='|' read -r _n _s _a <<< "${ifaces[$((sel-1))]}"
+            IFS='|' read -r _n _s _a <<< "${ifaces[$((10#$sel-1))]}"
             printf '%s' "$_n"
             return 0
         fi
@@ -377,7 +498,7 @@ choose_interfaces_multi() {
             resolved=""
             if [[ "$tok" =~ ^[0-9]+$ ]] && [ "$tok" -ge 1 ] 2>/dev/null \
                && [ "$tok" -le "${#ifaces[@]}" ] 2>/dev/null; then
-                IFS='|' read -r resolved _s _a <<< "${ifaces[$((tok-1))]}"
+                IFS='|' read -r resolved _s _a <<< "${ifaces[$((10#$tok-1))]}"
             else
                 # BUG FIX: unknown names were accepted verbatim, so a typo
                 # produced bogus firewall rules. Validate against the
@@ -488,7 +609,9 @@ ensure_nft_include() {
         log_success "Created $conf with drop-in include."
         return 0
     fi
-    if grep -qE 'include.*nftables\.d' "$conf" 2>/dev/null; then return 0; fi
+    # Only an uncommented glob include counts as wired: a commented-out
+    # line or a specific-file include does not load nat-tool.conf.
+    if grep -Eq '^[[:space:]]*include[[:space:]]+"?/etc/nftables\.d/\*\.conf"?[[:space:]]*(#.*)?$' "$conf" 2>/dev/null; then return 0; fi
     backup_file_once "$conf" || return 1
     tmp_conf=$(mktemp "${conf}.tmp.XXXXXX") || return 1
     if ! cat "$conf" > "$tmp_conf" || ! printf '\n# nat-tool: load saved NAT rules\ninclude "/etc/nftables.d/*.conf"\n' >> "$tmp_conf"; then
@@ -534,6 +657,13 @@ persist_nft() {
         log_error "Could not wire nftables drop-in include."; return 1
     fi
     if command -v systemctl >/dev/null 2>&1; then
+        # Record the prior enabled state so --rollback can restore it
+        # instead of leaving the service enabled by this tool forever.
+        if systemctl is-enabled nftables >/dev/null 2>&1; then
+            record nft_service_was_enabled "nftables"
+        else
+            record nft_service_was_disabled "nftables"
+        fi
         if systemctl enable nftables >/dev/null 2>&1; then
             log_success "nftables.service enabled (loads $NFT_PERSIST_FILE at boot)."
         else
@@ -550,18 +680,37 @@ persist_nft() {
 # ------------------------------------------------------------------------------#
 persist_ipt() {
     local wan="$1" lan="$2" dmz="$3"
-    local tmp_rules tmp_unit restore_bin ifc subnet l d
+    local tmp_rules tmp_unit restore_bin ifc subnet l d seen_subnets=" "
 
     mkdir -p "$IPT_PERSIST_DIR" || return 1
+
+    # Pre-validate BEFORE creating the temp file: every internal
+    # interface needs at least one IPv4 address. (Previously this check
+    # ran inside the redirected generation block, where 'return' exited
+    # the function before the block's cleanup handler could remove the
+    # temp file, leaking rules.v4.tmp.* files.)
+    for ifc in $lan $dmz; do
+        if [ -z "$(subnets_of "$ifc")" ]; then
+            log_error "Interface $ifc has no IPv4 address."
+            return 1
+        fi
+    done
+
     tmp_rules=$(mktemp "${IPT_RESTORE_FILE}.tmp.XXXXXX") || return 1
     {
         # --noflush lets iptables-restore add only nat-tool's rules at boot,
         # without replacing firewall rules owned by other services.
         echo '*nat'
         for ifc in $lan $dmz; do
-            subnet=$(subnet_of "$ifc")
-            [ -n "$subnet" ] || { log_error "Interface $ifc has no IPv4 address."; return 1; }
-            printf '%s\n' "-A POSTROUTING -o $wan -s $subnet -j MASQUERADE"
+            # One MASQUERADE per IPv4 subnet of the interface, de-duplicated
+            # across interfaces (two zones sharing a subnet get one rule).
+            for subnet in $(subnets_of "$ifc"); do
+                case "$seen_subnets" in
+                    *" $subnet "*) continue ;;
+                esac
+                seen_subnets+="$subnet "
+                printf '%s\n' "-A POSTROUTING -o $wan -s $subnet -j MASQUERADE"
+            done
         done
         if [ -z "$lan$dmz" ]; then
             printf '%s\n' "-A POSTROUTING -o $wan -j MASQUERADE"
@@ -576,6 +725,10 @@ persist_ipt() {
             done
             for d in $dmz; do
                 printf '%s\n' "-A FORWARD -i $d -o $wan -j ACCEPT"
+                # Return traffic for DMZ-initiated outbound flows (mirror
+                # of the LAN rule above; without it DMZ outbound breaks
+                # on hosts whose FORWARD policy is DROP).
+                printf '%s\n' "-A FORWARD -i $wan -o $d -m state --state RELATED,ESTABLISHED -j ACCEPT"
                 for l in $lan; do
                     printf '%s\n' "-A FORWARD -i $l -o $d -j DROP"
                     printf '%s\n' "-A FORWARD -i $d -o $l -j DROP"
@@ -635,28 +788,47 @@ EOF
 #------------------------------#
 
 remove_persistence() {
-    local removed=0
+    local removed=0 failures=0
     if [ -f "$NFT_PERSIST_FILE" ]; then
-        rm -f "$NFT_PERSIST_FILE" && log_success "Removed $NFT_PERSIST_FILE" && removed=1
+        if rm -f "$NFT_PERSIST_FILE"; then
+            log_success "Removed $NFT_PERSIST_FILE"; removed=1
+        else
+            log_error "FAILED to remove $NFT_PERSIST_FILE"; failures=$((failures+1))
+        fi
     fi
-    if [ -d "$(dirname "$NFT_PERSIST_FILE")" ] && ! grep -qE 'include.*nftables\.d' /etc/nftables.conf 2>/dev/null; then
+    if [ -d "$(dirname "$NFT_PERSIST_FILE")" ] && ! grep -qE '^[[:space:]]*include[[:space:]]+"?/etc/nftables\.d/\*\.conf"?[[:space:]]*(#.*)?$' /etc/nftables.conf 2>/dev/null; then
         rmdir "$(dirname "$NFT_PERSIST_FILE")" 2>/dev/null || true
     fi
     if [ -f "$IPT_RESTORE_FILE" ]; then
-        rm -f "$IPT_RESTORE_FILE" && log_success "Removed $IPT_RESTORE_FILE" && removed=1
+        if rm -f "$IPT_RESTORE_FILE"; then
+            log_success "Removed $IPT_RESTORE_FILE"; removed=1
+        else
+            log_error "FAILED to remove $IPT_RESTORE_FILE"; failures=$((failures+1))
+        fi
     fi
     if [ -d "$IPT_PERSIST_DIR" ]; then
         rmdir "$IPT_PERSIST_DIR" 2>/dev/null || true
     fi
     if [ -f "$IPT_UNIT_FILE" ]; then
-        systemctl disable nat-tool-restore >/dev/null 2>&1
-        rm -f "$IPT_UNIT_FILE" && log_success "Removed $IPT_UNIT_FILE" && removed=1
-        systemctl daemon-reload >/dev/null 2>&1
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl disable nat-tool-restore >/dev/null 2>&1 \
+                || log_warn "systemctl disable nat-tool-restore failed (unit file still removed)."
+        fi
+        if rm -f "$IPT_UNIT_FILE"; then
+            log_success "Removed $IPT_UNIT_FILE"; removed=1
+        else
+            log_error "FAILED to remove $IPT_UNIT_FILE"; failures=$((failures+1))
+        fi
+        command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload >/dev/null 2>&1 || true
     fi
     if [ -f "$SYSCTL_PERSIST_FILE" ]; then
-        rm -f "$SYSCTL_PERSIST_FILE" && log_success "Removed $SYSCTL_PERSIST_FILE" && removed=1
+        if rm -f "$SYSCTL_PERSIST_FILE"; then
+            log_success "Removed $SYSCTL_PERSIST_FILE"; removed=1
+        else
+            log_error "FAILED to remove $SYSCTL_PERSIST_FILE"; failures=$((failures+1))
+        fi
     fi
-    return 0
+    [ "$failures" -eq 0 ]
 }
 
 # ----------------------------- Apply rules ------------------------------------
@@ -750,6 +922,11 @@ apply_nft() {
             #------------------------------------------------------------#
             # This must be added only once. It is not dependent on       #
             # LAN/DMZ interface count.                                   #
+            # NOTE: placed first, so already-established flows are       #
+            # accepted even between zones; the LAN<->DMZ drop rules      #
+            # below apply to new flows. Unconfigured interfaces are      #
+            # governed by the chain policy (accept) above - see the      #
+            # wizard review note.                                        #
             #------------------------------------------------------------#
 
             echo 'add rule ip nat_tool forward ct state established,related accept'
@@ -868,46 +1045,74 @@ ipt_delete_if_exists() {
     return 0
 }
 
+# Add one iptables rule given its DELETION spec (e.g. "-t nat -D
+# POSTROUTING -o eth0 -j MASQUERADE" or "-D FORWARD -i eth1 -o eth0 -j
+# ACCEPT"): the -A form is derived by replacing the -D token.
+# If an identical rule already exists, it is left completely untouched
+# and NOT recorded in the manifest - it is not ours to roll back.
+# (Previously the old rule was deleted and replaced with an identical
+# one of ours, so rollback left one fewer copy than before nat-tool ran.)
+ipt_apply_rule() {
+    local delete_spec="$1"
+    # Word splitting of the recorded spec is intended.
+    # shellcheck disable=SC2206
+    local -a parts=($delete_spec) check_parts=() add_parts=()
+    local tok replaced=0
+    for tok in "${parts[@]}"; do
+        if [ "$tok" = "-D" ] && [ "$replaced" -eq 0 ]; then
+            check_parts+=("-C"); add_parts+=("-A"); replaced=1
+        else
+            check_parts+=("$tok"); add_parts+=("$tok")
+        fi
+    done
+    if [ "$replaced" -eq 0 ]; then
+        log_error "ipt_apply_rule: no -D token in spec: $delete_spec"
+        return 1
+    fi
+    if iptables "${check_parts[@]}" >/dev/null 2>&1; then
+        log_info "Rule already present (left untouched): $delete_spec"
+        return 0
+    fi
+    iptables "${add_parts[@]}" || return 1
+    record ipt_rule "$delete_spec"
+    return 0
+}
+
 apply_ipt() {
     local wan="$1" lan="$2" dmz="$3" ifc subnet l d
     mkdir -p "$BACKUP_DIR" || return 1
     APPLY_IPT_BACKUP=$(mktemp "$BACKUP_DIR/nat-tool-ipt-apply.XXXXXX") || return 1
     if ! iptables-save > "$APPLY_IPT_BACKUP"; then log_error "Could not snapshot current iptables rules."; cleanup_apply_temp; return 1; fi
     for ifc in $lan $dmz; do
-        subnet=$(subnet_of "$ifc")
-        if [ -z "$subnet" ]; then log_error "Interface $ifc has no IPv4 address - cannot build MASQUERADE rule."; return 1; fi
-        ipt_delete_if_exists -t nat POSTROUTING -o "$wan" -s "$subnet" -j MASQUERADE || return 1
-        iptables -t nat -A POSTROUTING -o "$wan" -s "$subnet" -j MASQUERADE || return 1
-        record ipt_rule "-t nat -D POSTROUTING -o $wan -s $subnet -j MASQUERADE"
+        # One MASQUERADE per IPv4 subnet of the interface (secondary
+        # subnets included; duplicates are left untouched by
+        # ipt_apply_rule's existence check).
+        local -a if_subnets=($(subnets_of "$ifc"))
+        if [ ${#if_subnets[@]} -eq 0 ]; then log_error "Interface $ifc has no IPv4 address - cannot build MASQUERADE rule."; return 1; fi
+        for subnet in "${if_subnets[@]}"; do
+            ipt_apply_rule "-t nat -D POSTROUTING -o $wan -s $subnet -j MASQUERADE" || return 1
+        done
     done
     if [ -z "$lan$dmz" ]; then
-        ipt_delete_if_exists -t nat POSTROUTING -o "$wan" -j MASQUERADE || return 1
-        iptables -t nat -A POSTROUTING -o "$wan" -j MASQUERADE || return 1
-        record ipt_rule "-t nat -D POSTROUTING -o $wan -j MASQUERADE"
+        ipt_apply_rule "-t nat -D POSTROUTING -o $wan -j MASQUERADE" || return 1
     fi
     if [ -n "$lan" ]; then
         for l in $lan; do
-            ipt_delete_if_exists FORWARD -i "$l" -o "$wan" -j ACCEPT || return 1
-            iptables -A FORWARD -i "$l" -o "$wan" -j ACCEPT || return 1
-            record ipt_rule "-D FORWARD -i $l -o $wan -j ACCEPT"
-            ipt_delete_if_exists FORWARD -i "$wan" -o "$l" -m state --state RELATED,ESTABLISHED -j ACCEPT || return 1
-            iptables -A FORWARD -i "$wan" -o "$l" -m state --state RELATED,ESTABLISHED -j ACCEPT || return 1
-            record ipt_rule "-D FORWARD -i $wan -o $l -m state --state RELATED,ESTABLISHED -j ACCEPT"
+            ipt_apply_rule "-D FORWARD -i $l -o $wan -j ACCEPT" || return 1
+            ipt_apply_rule "-D FORWARD -i $wan -o $l -m state --state RELATED,ESTABLISHED -j ACCEPT" || return 1
         done
     fi
     if [ -n "$dmz" ]; then
         for d in $dmz; do
-            ipt_delete_if_exists FORWARD -i "$d" -o "$wan" -j ACCEPT || return 1
-            iptables -A FORWARD -i "$d" -o "$wan" -j ACCEPT || return 1
-            record ipt_rule "-D FORWARD -i $d -o $wan -j ACCEPT"
+            ipt_apply_rule "-D FORWARD -i $d -o $wan -j ACCEPT" || return 1
+            # Return traffic for DMZ-initiated outbound flows (mirror of
+            # the LAN rule above; without it DMZ outbound breaks on hosts
+            # whose FORWARD policy is DROP).
+            ipt_apply_rule "-D FORWARD -i $wan -o $d -m state --state RELATED,ESTABLISHED -j ACCEPT" || return 1
             if [ -n "$lan" ]; then
                 for l in $lan; do
-                    ipt_delete_if_exists FORWARD -i "$l" -o "$d" -j DROP || return 1
-                    iptables -A FORWARD -i "$l" -o "$d" -j DROP || return 1
-                    record ipt_rule "-D FORWARD -i $l -o $d -j DROP"
-                    ipt_delete_if_exists FORWARD -i "$d" -o "$l" -j DROP || return 1
-                    iptables -A FORWARD -i "$d" -o "$l" -j DROP || return 1
-                    record ipt_rule "-D FORWARD -i $d -o $l -j DROP"
+                    ipt_apply_rule "-D FORWARD -i $l -o $d -j DROP" || return 1
+                    ipt_apply_rule "-D FORWARD -i $d -o $l -j DROP" || return 1
                 done
             fi
         done
@@ -922,6 +1127,10 @@ restore_forwarding_after_failed_apply() {
         previous=$(tac "$MANIFEST" 2>/dev/null | awk -F'\|' '$1=="sysctl_forward" {print $2; exit}')
         if [ -n "$previous" ]; then
             if sysctl -w net.ipv4.ip_forward="$previous" >/dev/null 2>&1; then log_success "Restored ip_forward=$previous after failed apply."; else log_error "Could not restore ip_forward=$previous after failed apply."; fi
+        else
+            # Previous value was unreadable; we turned forwarding on, so
+            # turn it back off rather than silently leaving it enabled.
+            if sysctl -w net.ipv4.ip_forward=0 >/dev/null 2>&1; then log_success "Disabled ip_forward after failed apply (previous value unknown)."; else log_error "Could not disable ip_forward after failed apply."; fi
         fi
         APPLY_FORWARDING_CHANGED=0
     fi
@@ -989,6 +1198,18 @@ show_status() {
     else
         iptables -t nat -L POSTROUTING -nv 2>/dev/null | grep -E "MASQUERADE|target" || log_warn "No MASQUERADE rules found."
     fi
+    # Stale rules from the OTHER backend (earlier runs) are not shown
+    # above - call that out instead of silently implying they are gone.
+    if [ "$BACKEND" = "nft" ]; then
+        if command -v iptables >/dev/null 2>&1 \
+           && iptables -t nat -S POSTROUTING 2>/dev/null | grep -q MASQUERADE; then
+            log_warn "iptables MASQUERADE rules are also present (from an earlier iptables run)."
+        fi
+    else
+        if nft list table ip nat_tool >/dev/null 2>&1; then
+            log_warn "nftables table 'nat_tool' is also present (from an earlier nftables run)."
+        fi
+    fi
     print_separator
     show_config
     print_separator
@@ -996,7 +1217,19 @@ show_status() {
     echo -e "  ${BOLD}Persistence:${RESET}"
     [ -f "$NFT_PERSIST_FILE" ]  && echo -e "      nft conf   : $NFT_PERSIST_FILE (present)"
     [ -f "$IPT_RESTORE_FILE" ]  && echo -e "      ipt file   : $IPT_RESTORE_FILE (present)"
-    [ -f "$IPT_UNIT_FILE" ]     && echo -e "      ipt unit   : enabled"
+    [ -f "$SYSCTL_PERSIST_FILE" ] && echo -e "      sysctl conf: $SYSCTL_PERSIST_FILE (present)"
+    if [ -f "$IPT_UNIT_FILE" ]; then
+        if command -v systemctl >/dev/null 2>&1 && systemctl is-enabled nat-tool-restore >/dev/null 2>&1; then
+            echo -e "      ipt unit   : enabled"
+        elif command -v systemctl >/dev/null 2>&1; then
+            echo -e "      ipt unit   : present but NOT enabled"
+        else
+            echo -e "      ipt unit   : present (systemctl unavailable)"
+        fi
+    fi
+    if [ -f "$NFT_PERSIST_FILE" ] && [ -f "$IPT_RESTORE_FILE" ]; then
+        echo -e "      ${DIM}note: persistence files for BOTH backends are present${RESET}"
+    fi
     if [ ! -f "$NFT_PERSIST_FILE" ] && [ ! -f "$IPT_RESTORE_FILE" ]; then
         echo -e "      ${DIM}not saved - rules will not survive reboot${RESET}"
     fi
@@ -1008,7 +1241,8 @@ main_wizard() {
     echo -e "${BLUE}${BOLD}  NAT Gateway Configuration Wizard${RESET}"
     print_separator
 
-    detect_available_backends || exit 1
+    # Return (not exit) on failure so the main menu regains control.
+    detect_available_backends || return 1
     manifest_init
 
     # NEW FEATURE: pick nftables or iptables (Enter = nftables when both exist)
@@ -1059,6 +1293,9 @@ main_wizard() {
         echo -e "      DMZ     : $DMZ_IFACES (isolated: no LAN<->DMZ traffic)"
         [ -z "$LAN_IFACE" ] && echo -e "      ${DIM}note: DMZ without LAN - only outbound to WAN${RESET}"
     }
+    if [ -n "$LAN_IFACE$DMZ_IFACES" ]; then
+        echo -e "      ${DIM}note: only LAN<->DMZ pairs are isolated; forwarding involving unconfigured interfaces follows the host firewall policy${RESET}"
+    fi
     print_separator
     ask confirm "  Apply this NAT setup? [y/N/c]: "
     # BUG FIX: was a mixed ||/&& chain (left-associative in bash) that only
@@ -1085,32 +1322,72 @@ main_wizard() {
     if [ $apply_rc -eq 0 ]; then
         log_success "NAT gateway is ACTIVE. Manifest: $MANIFEST"
         # ---- Persistence prompt (DEFAULT = YES so NAT survives reboots) ----
+        # NOTE: at this point the rules are already applied, so 'c' here
+        # cancels only the persistence step (use --rollback to undo the
+        # applied rules). Unrecognized answers are reprompted, not
+        # silently treated as yes.
         echo ""
-        ask persist_answer "  Make rules persist across reboot? [Y/n/c]: "
-        if is_cancel "$persist_answer"; then
-            log_warn "Cancelled (rules stay active until reboot only)."
-        elif [[ "$persist_answer" =~ ^[Nn]$ ]]; then
-            log_info "Skipping persistence - rules are active for this session only."
-        else
-            local persist_ok=0
-            if [ "$BACKEND" = "nft" ]; then
-                persist_nft && persist_forwarding && persist_ok=1
+        local persist_choice=""
+        while true; do
+            ask persist_answer "  Make rules persist across reboot? [Y/n/c]: "
+            if is_cancel "$persist_answer"; then
+                log_warn "Persistence cancelled (rules stay active until reboot only; use --rollback to undo them now)."
+                break
+            elif [[ "$persist_answer" =~ ^[Nn]$ ]]; then
+                log_info "Skipping persistence - rules are active for this session only."
+                break
+            elif [[ "$persist_answer" =~ ^([Yy]|)$ ]]; then
+                persist_choice="yes"
+                break
             else
-                persist_ipt "$WAN_IFACE" "$LAN_IFACE" "$DMZ_IFACES" \
-                    && persist_forwarding && persist_ok=1
+                log_warn "Please answer y, n or c (Enter = y)."
             fi
-            if [ $persist_ok -eq 1 ]; then
-                log_success "NAT rules will be restored automatically at next boot."
+        done
+        if [ "$persist_choice" = "yes" ]; then
+            # Report each persistence step separately: a sysctl failure
+            # must not claim the firewall persistence failed (or vice
+            # versa), and vice versa.
+            if [ "$BACKEND" = "nft" ]; then
+                if persist_nft; then
+                    log_success "Firewall persistence saved - rules will be restored at next boot."
+                else
+                    log_error "Firewall persistence step FAILED (see above; artifacts are recorded in the manifest for --rollback)."
+                fi
             else
-                log_warn "Persistence save failed - rules are active for this boot only."
+                if persist_ipt "$WAN_IFACE" "$LAN_IFACE" "$DMZ_IFACES"; then
+                    log_success "Firewall persistence saved - rules will be restored at next boot."
+                else
+                    log_error "Firewall persistence step FAILED (see above; artifacts are recorded in the manifest for --rollback)."
+                fi
+            fi
+            if persist_forwarding; then
+                log_success "IP forwarding persistence saved."
+            else
+                log_error "IP forwarding persistence step FAILED (see above)."
             fi
         fi
 
         log_info "Undo anytime with: sudo bash $0 --rollback"
     else
         log_error "Rule application failed - restoring pre-apply state..."
+        local ipt_restore_failed=0
         if [ "$BACKEND" = "ipt" ] && [ -n "$APPLY_IPT_BACKUP" ] && [ -s "$APPLY_IPT_BACKUP" ]; then
-            if iptables-restore < "$APPLY_IPT_BACKUP"; then log_success "Restored previous iptables rules."; else log_error "CRITICAL: failed to restore previous iptables rules."; fi
+            if iptables-restore < "$APPLY_IPT_BACKUP"; then
+                log_success "Restored previous iptables rules."
+            else
+                ipt_restore_failed=1
+                log_error "CRITICAL: failed to restore previous iptables rules from snapshot $APPLY_IPT_BACKUP (snapshot and manifest retained for manual recovery)."
+            fi
+        fi
+        if [ "$ipt_restore_failed" -eq 1 ]; then
+            # Preserve the snapshot file and the manifest: deleting the
+            # snapshot and truncating the manifest here would orphan the
+            # partially-applied rules with no way to recover or roll back.
+            APPLY_IPT_BACKUP=""
+            cleanup_apply_temp
+            restore_forwarding_after_failed_apply
+            log_error "Rule application failed; pre-apply state was NOT fully restored - see CRITICAL message above."
+            return 1
         fi
         cleanup_apply_temp
         restore_forwarding_after_failed_apply
@@ -1122,12 +1399,63 @@ main_wizard() {
     fi
 }
 
+# ----------------------------- Main menu --------------------------------------
+# Interactive entry point (no CLI option): pick an action, it runs, then
+# control returns here. The --rollback / --status / --help options bypass
+# the menu entirely (see dispatch below).
+main_menu() {
+    local choice=""
+    while true; do
+        clear
+        print_banner
+
+        echo -e "${BOLD}  Main Menu:${RESET}"
+        echo "    1) Setup NAT Gateway"
+        echo "    2) Show Current NAT Rules"
+        echo "    3) Rollback All NAT Changes"
+        echo "    4) Exit"
+        print_separator
+        if command -v sysctl >/dev/null 2>&1; then
+            echo -e "  ${BOLD}ip_forward:${RESET} $(sysctl -n net.ipv4.ip_forward 2>/dev/null)"
+            print_separator
+        fi
+
+        read -r -p "  Please choose an option [1-4]: " choice || { echo ""; log_warn "End of input received; exiting."; break; }
+
+        case "$choice" in
+            1) main_wizard; pause_menu ;;
+            2) show_status; pause_menu ;;
+            3) do_rollback; pause_menu ;;
+            4) clear; echo "Exiting script. Goodbye!"; return 0 ;;
+            *)
+                clear
+                print_banner
+                log_error "Invalid option. Please select a number between 1 and 4."
+                sleep 1
+                ;;
+        esac
+    done
+}
+
 # -------------------------------------------------------------#
 #                Command Line Status                           #
 #--------------------------------------------------------------#
 
+# Strict dispatch: exactly zero or one known option. Unknown options are
+# an error (exit 2), never a fallthrough into the wizard.
+if [ $# -gt 1 ]; then
+    echo "nat.sh: expected at most one option, got: $*" >&2
+    echo "Run 'sudo bash $0 --help' for usage." >&2
+    exit 2
+fi
 case "${1:-}" in
-    --rollback) check_root; do_rollback ;;
+    --rollback) check_root; do_rollback; exit $? ;;
     --status)   check_root; show_status ;;
-    *)          check_root; main_wizard ;;
+    --help|-h|help) print_usage ;;
+    "")         check_root; main_menu ;;
+    *)
+        echo "nat.sh: unknown option: $1" >&2
+        echo "Run 'sudo bash $0 --help' for usage." >&2
+        exit 2
+        ;;
 esac

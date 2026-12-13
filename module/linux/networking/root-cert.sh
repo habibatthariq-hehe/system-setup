@@ -10,20 +10,43 @@
 #   sudo bash root-cert.sh              normal interactive run
 #   sudo bash root-cert.sh --dry-run    run in simulated mode
 #   sudo bash root-cert.sh --rollback   remove generated files
+#   sudo bash root-cert.sh --ca-dir DIR use DIR as the CA base directory
+#   bash root-cert.sh --help            show usage
 # ==============================================================================
 
 set -o pipefail
 
 DRY_RUN=false
 DO_ROLLBACK=false
+SHOW_HELP=false
+CA_DIR_CLI=""
 
+# Strict flag parsing: unknown options are an error (exit 2), never ignored.
+_expect_ca_dir_value=false
 for arg in "$@"; do
-    if [[ "$arg" == "--dry-run" ]]; then
-        DRY_RUN=true
-    elif [[ "$arg" == "--rollback" ]]; then
-        DO_ROLLBACK=true
+    if [ "$_expect_ca_dir_value" = true ]; then
+        CA_DIR_CLI="$arg"
+        _expect_ca_dir_value=false
+        continue
     fi
+    case "$arg" in
+        --dry-run)   DRY_RUN=true ;;
+        --rollback)  DO_ROLLBACK=true ;;
+        --help|-h|help) SHOW_HELP=true ;;
+        --ca-dir)    _expect_ca_dir_value=true ;;
+        --ca-dir=*)  CA_DIR_CLI="${arg#--ca-dir=}" ;;
+        *)
+            echo "root-cert.sh: unknown option: $arg" >&2
+            echo "Run 'bash $0 --help' for usage." >&2
+            exit 2
+            ;;
+    esac
 done
+if [ "$_expect_ca_dir_value" = true ]; then
+    echo "root-cert.sh: --ca-dir requires a directory argument" >&2
+    exit 2
+fi
+unset _expect_ca_dir_value
 
 # ----------------------------- UI Colors & Formatting -------------------------
 RED='\033[0;31m'
@@ -81,7 +104,99 @@ dry_run_print() { echo -e "  ${YELLOW}${BOLD}[DRY RUN]${RESET} $1"; }
 
 pause_menu() {
     echo ""
-    read -p "  Press [Enter] to return to the main menu..." _
+    read -r -p "  Press [Enter] to return to the main menu..." _ || true
+}
+
+print_usage() {
+    cat <<USAGE
+Usage: sudo bash $0 [options]
+
+Options:
+  --dry-run        Simulated mode: print intended actions, change nothing
+                   (may be run without root; dry-run cannot be turned off
+                   mid-session unless running as root)
+  --rollback       Remove files recorded in the CA manifest, then exit
+                   (combine with --ca-dir or --dry-run as needed)
+  --ca-dir DIR     Use DIR as CA base directory instead of prompting / default
+  --ca-dir=DIR     Same as --ca-dir DIR
+  --help, -h       Show this help and exit
+
+Without options, an interactive menu is shown. Root is required for all
+operations that write files.
+USAGE
+}
+
+# Validate a CA base directory before it is used for setup or rollback.
+# Rejects: empty, '.'/'..' path traversal, '|' or newlines (they would
+# corrupt the action|path manifest format), leading dashes, existing
+# non-directories, and system directories (including ancestors of the
+# default CA dir, so rollback can never rm -rf a system tree).
+# Returns 0 if acceptable, 1 otherwise.
+validate_ca_dir() {
+    local dir="$1"
+    if [ -z "$dir" ]; then
+        log_error "CA directory must not be empty."
+        return 1
+    fi
+    case "$dir" in
+        *"|"*|*$'\n'*|*$'\r'*)
+            log_error "CA directory must not contain '|' or newlines: $dir"
+            return 1
+            ;;
+        -*)
+            log_error "CA directory must not start with '-': $dir"
+            return 1
+            ;;
+        ".."|"."|"./"|"../"|*"../"*|*"/.."|*"/../"*)
+            log_error "CA directory must not contain '.'/'..' traversal: $dir"
+            return 1
+            ;;
+    esac
+    if [ -e "$dir" ] && [ ! -d "$dir" ]; then
+        log_error "CA path exists and is not a directory: $dir"
+        return 1
+    fi
+    # System-directory denylist (exact paths). The default CA dir itself
+    # is allowed; its ancestors are not.
+    case "$dir" in
+        /|/etc|/etc/ssl|/etc/pki|/etc/pki/ca-trust|/etc/pki/ca-trust/source|\
+        /etc/pki/ca-trust/source/anchors|/usr|/usr/local|\
+        /usr/local/share|/usr/local/share/ca-certificates|\
+        /bin|/sbin|/lib|/lib64|/boot|/root|/home|/var|/proc|/sys|/dev)
+            log_error "Refusing to use system directory as CA dir: $dir"
+            return 1
+            ;;
+    esac
+    if [ "$dir" != "$DEFAULT_CA_DIR" ]; then
+        case "$DEFAULT_CA_DIR" in
+            "$dir"/*)
+                log_error "Refusing to use ancestor of default CA dir: $dir"
+                return 1
+                ;;
+        esac
+    fi
+    return 0
+}
+
+# Ask before overwriting an existing file. $1 = path.
+# Returns 0 = proceed, 1 = abort. In dry-run mode only prints and proceeds.
+confirm_overwrite() {
+    local existing_path="$1"
+    if [ ! -e "$existing_path" ]; then
+        return 0
+    fi
+    if [ "$DRY_RUN" = true ]; then
+        dry_run_print "Would prompt before overwriting existing file: $existing_path"
+        return 0
+    fi
+    log_warn "File already exists: $existing_path"
+    local reply=""
+    read -r -p "  Overwrite it? Type 'yes' to continue: " reply || return 1
+    if [ "$reply" != "yes" ]; then
+        log_info "Aborted: $existing_path left untouched."
+        return 1
+    fi
+    return 0
 }
 
 # Check if input indicates user wants to cancel
@@ -165,6 +280,10 @@ record() {
     if [ "$DRY_RUN" = true ]; then
         dry_run_print "Would record: $action | $*"
     else
+        if [ -z "$MANIFEST" ] || [ ! -d "$(dirname "$MANIFEST")" ]; then
+            log_warn "No manifest available; not recording rollback entry: $action | $*"
+            return 0
+        fi
         printf '%s\n' "$action|$*" >> "$MANIFEST"
     fi
 }
@@ -177,11 +296,31 @@ do_rollback() {
 
     if [ ! -f "$MANIFEST" ]; then
         log_warn "No manifest found at $MANIFEST. Nothing to rollback."
-        return
+        return 0
+    fi
+
+    # Snapshot the manifest first: entries must be undone in REVERSE
+    # order (files/trust entries before the DIR entry that contains
+    # them), and the manifest itself lives inside $CA_DIR, so it has
+    # to be read and truncated before anything is deleted.
+    local -a rb_actions=() rb_paths=()
+    local rb_action="" rb_path=""
+    while IFS='|' read -r rb_action rb_path || [ -n "$rb_action" ]; do
+        [ -n "$rb_action" ] && rb_actions+=("$rb_action") && rb_paths+=("$rb_path")
+        rb_action=""; rb_path=""
+    done < "$MANIFEST"
+
+    if [ "$DRY_RUN" = true ]; then
+        dry_run_print "Would truncate manifest: $MANIFEST (${#rb_actions[@]} recorded item(s))"
+    else
+        : > "$MANIFEST"
     fi
 
     local count=0
-    while IFS='|' read -r action path; do
+    local i
+    for (( i=${#rb_actions[@]}-1; i>=0; i-- )); do
+        local action="${rb_actions[i]}"
+        local path="${rb_paths[i]}"
         case "$action" in
             FILE)
                 if [ -f "$path" ]; then
@@ -191,7 +330,7 @@ do_rollback() {
                         rm -f "$path"
                         log_info "Removed: $path"
                     fi
-                    ((count++))
+                    count=$((count+1))
                 fi
                 ;;
             DIR)
@@ -202,7 +341,7 @@ do_rollback() {
                         rm -rf "$path"
                         log_info "Removed directory: $path"
                     fi
-                    ((count++))
+                    count=$((count+1))
                 fi
                 ;;
             TRUST)
@@ -219,20 +358,18 @@ do_rollback() {
                         fi
                         log_info "Removed trust entry: $path"
                     fi
-                    ((count++))
+                    count=$((count+1))
                 fi
                 ;;
         esac
-    done < "$MANIFEST"
+    done
 
     if [ "$count" -eq 0 ]; then
         log_warn "No files matched for rollback (already cleaned?)."
     else
         log_success "Rolled back $count item(s)."
-        if [ "$DRY_RUN" != true ]; then
-            : > "$MANIFEST"
-        fi
     fi
+    return 0
 }
 
 # ----------------------------- Directory Setup --------------------------------
@@ -261,13 +398,17 @@ prompt_ca_directory() {
     print_separator
     log_info "Default CA directory: ${CYAN}$DEFAULT_CA_DIR${RESET}"
     echo ""
-    read -p "  Enter CA base directory (Enter = default, 'c' = cancel): " input_dir
+    read -r -p "  Enter CA base directory (Enter = default, 'c' = cancel): " input_dir || return 1
 
     if is_cancel "$input_dir"; then
         return 1
     fi
 
     CA_DIR="${input_dir:-$DEFAULT_CA_DIR}"
+    if ! validate_ca_dir "$CA_DIR"; then
+        CA_DIR=""
+        return 1
+    fi
     init_ca_paths
 
     log_info "Using CA directory: ${CYAN}$CA_DIR${RESET}"
@@ -294,7 +435,10 @@ setup_ca_directories() {
         if [ "$DRY_RUN" = true ]; then
             dry_run_print "Would create directory: $d"
         else
-            mkdir -p "$d"
+            if ! mkdir -p "$d"; then
+                log_error "Failed to create directory: $d"
+                return 1
+            fi
         fi
     done
 
@@ -302,7 +446,10 @@ setup_ca_directories() {
         dry_run_print "Would set permissions 700 on private directories"
         dry_run_print "Would initialize serial/index files"
     else
-        chmod 700 "$CA_DIR/private" "$INTERMEDIATE_DIR/private"
+        if ! chmod 700 "$CA_DIR/private" "$INTERMEDIATE_DIR/private"; then
+            log_error "Failed to set permissions on private directories."
+            return 1
+        fi
 
         [ ! -f "$ROOT_INDEX" ]         && touch "$ROOT_INDEX"
         [ ! -f "$ROOT_SERIAL" ]        && echo "1000" > "$ROOT_SERIAL"
@@ -312,8 +459,8 @@ setup_ca_directories() {
         [ ! -f "$INTERMEDIATE_CRLNUM" ] && echo "1000" > "$INTERMEDIATE_CRLNUM"
     fi
 
-    record "DIR" "$CA_DIR"
     manifest_init
+    record "DIR" "$CA_DIR"
     log_success "CA directory structure created."
 }
 
@@ -325,15 +472,20 @@ generate_openssl_conf() {
     local conf_file="$conf_dir/openssl.cnf"
 
     local ca_dir_ref="$conf_dir"
-    local policy="policy_strict"
+    # Root uses policy_loose so an Intermediate subject that differs
+    # from the Root subject (e.g. different Organization) can be signed;
+    # policy_strict rejected such CSRs with a raw OpenSSL mismatch error.
+    local policy="policy_loose"
     local cert_file="$conf_dir/certs/ca.crt"
     local key_file="$conf_dir/private/ca.key"
+    local crl_file="ca.crl.pem"
     local default_days=7300
 
     if [ "$conf_type" = "intermediate" ]; then
         policy="policy_loose"
         cert_file="$conf_dir/certs/intermediate.crt"
         key_file="$conf_dir/private/intermediate.key"
+        crl_file="intermediate.crl.pem"
         default_days=3650
     fi
 
@@ -342,7 +494,18 @@ generate_openssl_conf() {
         return 0
     fi
 
-    cat > "$conf_file" << CNFEOF
+    # Never clobber an existing (possibly hand-edited) config silently.
+    if [ -f "$conf_file" ]; then
+        local conf_backup="$conf_file.bak.$(date +%Y%m%d%H%M%S)"
+        if cp -a "$conf_file" "$conf_backup"; then
+            log_info "Backed up existing openssl.cnf to ${CYAN}$conf_backup${RESET}"
+        else
+            log_error "Failed to back up existing $conf_file; aborting."
+            return 1
+        fi
+    fi
+
+    if ! cat > "$conf_file" << CNFEOF
 # OpenSSL configuration — auto-generated by root-cert.sh
 # Type: $conf_type
 
@@ -360,7 +523,7 @@ RANDFILE          = \$dir/private/.rand
 private_key       = $key_file
 certificate       = $cert_file
 crlnumber         = \$dir/crlnumber
-crl               = \$dir/crl/ca.crl.pem
+crl               = \$dir/crl/$crl_file
 crl_extensions    = crl_ext
 default_crl_days  = 30
 default_md        = sha256
@@ -445,12 +608,25 @@ authorityKeyIdentifier = keyid,issuer
 keyUsage               = critical, digitalSignature
 extendedKeyUsage       = critical, OCSPSigning
 CNFEOF
+    then
+        log_error "Failed to write $conf_file"
+        return 1
+    fi
 
     record "FILE" "$conf_file"
     log_success "Generated openssl.cnf for ${conf_type} at ${CYAN}$conf_file${RESET}"
 }
 
 # ----------------------------- Subject Prompt ---------------------------------
+
+# Escape a DN field value for use in an openssl -subj string, so that
+# '/' (the DN separator) and other metacharacters in user input cannot
+# inject extra RDN components.
+escape_dn_value() {
+    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/\//\\\//g' -e 's/+/\\+/g' \
+        -e 's/,/\\,/g' -e 's/=/\\=/g' -e 's/;/\\;/g' -e 's/</\\</g' \
+        -e 's/>/\\>/g' -e 's/"/\\"/g'
+}
 
 prompt_subject() {
     local label="$1"
@@ -459,39 +635,39 @@ prompt_subject() {
     echo -e "  ${BOLD}Certificate Subject — $label${RESET}"
     print_separator
 
-    read -p "  Country (2-letter, e.g. US) [US]: " C
+    read -r -p "  Country (2-letter, e.g. US) [US]: " C || return 1
     is_cancel "$C" && return 1
     C="${C:-US}"
     if [[ ! "$C" =~ ^[A-Za-z]{2}$ ]]; then
         log_warn "Country code should be 2 letters. Using as-is: $C"
     fi
 
-    read -p "  State/Province [California]: " ST
+    read -r -p "  State/Province [California]: " ST || return 1
     is_cancel "$ST" && return 1
     ST="${ST:-California}"
 
-    read -p "  Locality/City [San Francisco]: " L
+    read -r -p "  Locality/City [San Francisco]: " L || return 1
     is_cancel "$L" && return 1
     L="${L:-San Francisco}"
 
-    read -p "  Organization [My Organization]: " O
+    read -r -p "  Organization [My Organization]: " O || return 1
     is_cancel "$O" && return 1
     O="${O:-My Organization}"
 
-    read -p "  Organizational Unit (optional) []: " OU
+    read -r -p "  Organizational Unit (optional) []: " OU || return 1
     is_cancel "$OU" && return 1
 
-    read -p "  Common Name [$default_cn]: " CN
+    read -r -p "  Common Name [$default_cn]: " CN || return 1
     is_cancel "$CN" && return 1
     CN="${CN:-$default_cn}"
 
-    read -p "  Email (optional) []: " EMAIL
+    read -r -p "  Email (optional) []: " EMAIL || return 1
     is_cancel "$EMAIL" && return 1
 
-    SUBJECT="/C=$C/ST=$ST/L=$L/O=$O"
-    [ -n "$OU" ] && SUBJECT="$SUBJECT/OU=$OU"
-    SUBJECT="$SUBJECT/CN=$CN"
-    [ -n "$EMAIL" ] && SUBJECT="$SUBJECT/emailAddress=$EMAIL"
+    SUBJECT="/C=$(escape_dn_value "$C")/ST=$(escape_dn_value "$ST")/L=$(escape_dn_value "$L")/O=$(escape_dn_value "$O")"
+    [ -n "$OU" ] && SUBJECT="$SUBJECT/OU=$(escape_dn_value "$OU")"
+    SUBJECT="$SUBJECT/CN=$(escape_dn_value "$CN")"
+    [ -n "$EMAIL" ] && SUBJECT="$SUBJECT/emailAddress=$(escape_dn_value "$EMAIL")"
 
     log_info "Subject: ${CYAN}$SUBJECT${RESET}"
     return 0
@@ -509,11 +685,18 @@ generate_root_ca() {
         prompt_ca_directory || return
     fi
 
-    setup_ca_directories
-    generate_openssl_conf "root" "$CA_DIR"
+    # Refuse to silently clobber an existing Root CA in this directory.
+    if [ -e "$ROOT_KEY" ] || [ -e "$ROOT_CERT" ]; then
+        log_warn "Root CA key/certificate already exist in $CA_DIR. Generating a new one invalidates everything issued by the old Root CA."
+        confirm_overwrite "$ROOT_KEY" || return
+        confirm_overwrite "$ROOT_CERT" || return
+    fi
+
+    setup_ca_directories || return
+    generate_openssl_conf "root" "$CA_DIR" || return
 
     echo ""
-    read -p "  RSA key size (2048/4096) [4096]: " keysize
+    read -r -p "  RSA key size (2048/4096) [4096]: " keysize || return 1
     is_cancel "$keysize" && return
     keysize="${keysize:-4096}"
     if [[ "$keysize" != "2048" && "$keysize" != "4096" ]]; then
@@ -521,7 +704,7 @@ generate_root_ca() {
         keysize=4096
     fi
 
-    read -p "  Root CA validity in days [7300 (~20 years)]: " validity
+    read -r -p "  Root CA validity in days [7300 (~20 years)]: " validity || return 1
     is_cancel "$validity" && return
     validity="${validity:-7300}"
     if ! [[ "$validity" =~ ^[0-9]+$ ]] || [ "$validity" -lt 1 ]; then
@@ -534,6 +717,7 @@ generate_root_ca() {
 
     # Generate root key
     echo ""
+    log_warn "You will be prompted to set a passphrase for the Root CA key. Remember it: it is required for every later signing operation."
     log_info "Generating Root CA private key ($keysize bits)..."
     if [ "$DRY_RUN" = true ]; then
         dry_run_print "Would run: openssl genrsa -aes256 -out $ROOT_KEY $keysize"
@@ -597,14 +781,31 @@ generate_intermediate_ca() {
         return
     fi
 
-    generate_openssl_conf "intermediate" "$INTERMEDIATE_DIR"
+    # Refuse to silently clobber an existing Intermediate CA.
+    if [ -e "$INTERMEDIATE_KEY" ] || [ -e "$INTERMEDIATE_CERT" ]; then
+        log_warn "Intermediate CA key/certificate already exist. Replacing them invalidates everything issued by the old Intermediate CA."
+        confirm_overwrite "$INTERMEDIATE_KEY" || return
+        confirm_overwrite "$INTERMEDIATE_CERT" || return
+    fi
+
+    # Intermediate dir may be missing when resuming an existing CA dir.
+    if [ "$DRY_RUN" != true ]; then
+        mkdir -p "$INTERMEDIATE_DIR/certs" "$INTERMEDIATE_DIR/crl" \
+            "$INTERMEDIATE_DIR/newcerts" "$INTERMEDIATE_DIR/private" \
+            "$INTERMEDIATE_DIR/csr" || return 1
+    fi
+    generate_openssl_conf "intermediate" "$INTERMEDIATE_DIR" || return
 
     echo ""
-    read -p "  Intermediate key size (2048/4096) [4096]: " keysize
+    read -r -p "  Intermediate key size (2048/4096) [4096]: " keysize || return 1
     is_cancel "$keysize" && return
     keysize="${keysize:-4096}"
+    if [[ "$keysize" != "2048" && "$keysize" != "4096" ]]; then
+        log_warn "Invalid key size '$keysize'. Defaulting to 4096."
+        keysize=4096
+    fi
 
-    read -p "  Intermediate CA validity in days [3650 (~10 years)]: " validity
+    read -r -p "  Intermediate CA validity in days [3650 (~10 years)]: " validity || return 1
     is_cancel "$validity" && return
     validity="${validity:-3650}"
     if ! [[ "$validity" =~ ^[0-9]+$ ]] || [ "$validity" -lt 1 ]; then
@@ -617,6 +818,7 @@ generate_intermediate_ca() {
 
     # Generate intermediate key
     echo ""
+    log_warn "You will be prompted to set a passphrase for the Intermediate CA key. Remember it: it is required for every later signing operation."
     log_info "Generating Intermediate CA private key ($keysize bits)..."
     if [ "$DRY_RUN" = true ]; then
         dry_run_print "Would run: openssl genrsa -aes256 -out $INTERMEDIATE_KEY $keysize"
@@ -677,7 +879,10 @@ generate_intermediate_ca() {
     if [ "$DRY_RUN" = true ]; then
         dry_run_print "Would create chain file at $chain_file"
     else
-        cat "$INTERMEDIATE_CERT" "$ROOT_CERT" > "$chain_file"
+        if ! cat "$INTERMEDIATE_CERT" "$ROOT_CERT" > "$chain_file"; then
+            log_error "Failed to create certificate chain file: $chain_file"
+            return 1
+        fi
         chmod 444 "$chain_file"
         record "FILE" "$chain_file"
         log_success "Certificate chain: ${CYAN}$chain_file${RESET}"
@@ -730,17 +935,25 @@ generate_end_entity_cert() {
     log_info "Signing with: ${CYAN}$signing_label${RESET}"
 
     echo ""
-    read -p "  Certificate name (e.g. webserver, api-client) [my-$cert_type]: " cert_name
+    read -r -p "  Certificate name (e.g. webserver, api-client) [my-$cert_type]: " cert_name || return 1
     is_cancel "$cert_name" && return
     cert_name="${cert_name:-my-$cert_type}"
     # Sanitize
     cert_name=$(echo "$cert_name" | tr -cd 'a-zA-Z0-9._-')
+    if [ -z "$cert_name" ]; then
+        log_error "Certificate name is empty after sanitization."
+        return
+    fi
 
-    read -p "  Key size (2048/4096) [2048]: " keysize
+    read -r -p "  Key size (2048/4096) [2048]: " keysize || return 1
     is_cancel "$keysize" && return
     keysize="${keysize:-2048}"
+    if [[ "$keysize" != "2048" && "$keysize" != "4096" ]]; then
+        log_warn "Invalid key size '$keysize'. Defaulting to 2048."
+        keysize=2048
+    fi
 
-    read -p "  Validity in days [365]: " validity
+    read -r -p "  Validity in days [365]: " validity || return 1
     is_cancel "$validity" && return
     validity="${validity:-365}"
     if ! [[ "$validity" =~ ^[0-9]+$ ]] || [ "$validity" -lt 1 ]; then
@@ -758,9 +971,17 @@ generate_end_entity_cert() {
         echo -e "  ${BOLD}Subject Alternative Names (SAN)${RESET}"
         log_info "Enter DNS names and/or IPs, comma-separated."
         log_info "Example: DNS:example.com,DNS:www.example.com,IP:192.168.1.10"
-        read -p "  SAN (leave empty to skip): " san_input
+        read -r -p "  SAN (leave empty to skip): " san_input || return 1
         is_cancel "$san_input" && return
         if [ -n "$san_input" ]; then
+            # Entries like DNS:example.com,DNS:www.example.com,IP:192.168.1.10
+            # Reject anything that could break the generated config file.
+            local san_re='^(DNS|IP|email|URI):[^,[:space:]#;]+(,(DNS|IP|email|URI):[^,[:space:]#;]+)*$'
+            if ! [[ "$san_input" =~ $san_re ]]; then
+                log_error "Invalid SAN format: $san_input"
+                log_info "Expected e.g. DNS:example.com,DNS:www.example.com,IP:192.168.1.10"
+                return
+            fi
             san_ext="$san_input"
         fi
     fi
@@ -769,6 +990,17 @@ generate_end_entity_cert() {
     local out_key="$out_dir/${cert_name}.key"
     local out_csr="$CA_DIR/csr/${cert_name}.csr"
     local out_cert="$out_dir/${cert_name}.crt"
+
+    # Refuse to silently clobber an existing key/cert pair for this name.
+    if [ -e "$out_key" ] || [ -e "$out_cert" ]; then
+        log_warn "Certificate '${cert_name}' already exists in $CA_DIR."
+        confirm_overwrite "$out_key" || return
+        confirm_overwrite "$out_cert" || return
+    fi
+
+    if [ "$DRY_RUN" != true ]; then
+        mkdir -p "$out_dir" "$CA_DIR/csr" || return 1
+    fi
 
     # Generate private key (no passphrase for end-entity by default)
     echo ""
@@ -791,7 +1023,7 @@ generate_end_entity_cert() {
     if [ -n "$san_ext" ]; then
         csr_conf="$CA_DIR/csr/${cert_name}-csr.cnf"
         if [ "$DRY_RUN" != true ]; then
-            cat > "$csr_conf" << CSRCNF
+            if ! cat > "$csr_conf" << CSRCNF
 [req]
 default_bits       = $keysize
 distinguished_name = req_dn
@@ -804,6 +1036,10 @@ CN = $CN
 [v3_req]
 subjectAltName = $san_ext
 CSRCNF
+            then
+                log_error "Failed to write CSR config: $csr_conf"
+                return 1
+            fi
             record "FILE" "$csr_conf"
         fi
     fi
@@ -831,10 +1067,41 @@ CSRCNF
     if [ "$DRY_RUN" = true ]; then
         dry_run_print "Would sign $cert_type cert: $out_cert"
     else
-        local sign_cmd=(openssl ca -config "$signing_conf" -extensions "$ext_name" -days "$validity" -notext -md sha256 -in "$out_csr" -out "$out_cert" -batch)
-        # If SAN, add extensions inline
-        if [ -n "$san_ext" ] && [ -n "$csr_conf" ]; then
-            sign_cmd+=(-extfile "$csr_conf" -extensions v3_req)
+        local sign_cmd=(openssl ca -config "$signing_conf" -days "$validity" -notext -md sha256 -in "$out_csr" -out "$out_cert" -batch)
+        if [ -n "$san_ext" ]; then
+            # Merge the SAN into a copy of the server/client extension
+            # section and pass it as the ONLY -extensions section.
+            # (Passing -extensions twice made OpenSSL use only the last
+            # one, silently dropping basicConstraints/keyUsage/EKU.)
+            local san_sign_conf="$CA_DIR/csr/${cert_name}-sign.cnf"
+            local san_ns_type san_ku san_eku
+            if [ "$cert_type" = "server" ]; then
+                san_ns_type="server"
+                san_ku="critical, digitalSignature, keyEncipherment"
+                san_eku="serverAuth"
+            else
+                san_ns_type="client, email"
+                san_ku="critical, nonRepudiation, digitalSignature, keyEncipherment"
+                san_eku="clientAuth, emailProtection"
+            fi
+            if ! cat > "$san_sign_conf" << SANEOF
+[cert_ext_san]
+basicConstraints       = CA:FALSE
+nsCertType             = $san_ns_type
+subjectKeyIdentifier   = hash
+authorityKeyIdentifier = keyid,issuer:always
+keyUsage               = $san_ku
+extendedKeyUsage       = $san_eku
+subjectAltName         = $san_ext
+SANEOF
+            then
+                log_error "Failed to write signing extensions config: $san_sign_conf"
+                return 1
+            fi
+            record "FILE" "$san_sign_conf"
+            sign_cmd+=(-extfile "$san_sign_conf" -extensions cert_ext_san)
+        else
+            sign_cmd+=(-extensions "$ext_name")
         fi
         "${sign_cmd[@]}"
         if [ $? -ne 0 ]; then
@@ -860,11 +1127,11 @@ CSRCNF
 inspect_certificate() {
     clear
     print_banner
-    echo -e "${BOLD}  [4] Inspect Certificate${RESET}"
+    echo -e "${BOLD}  [5] Inspect Certificate${RESET}"
     print_separator
     echo ""
 
-    read -p "  Path to certificate file (.crt/.pem): " cert_path
+    read -r -p "  Path to certificate file (.crt/.pem): " cert_path || return 1
     is_cancel "$cert_path" && return
 
     if [ ! -f "$cert_path" ]; then
@@ -893,15 +1160,18 @@ inspect_certificate() {
 verify_certificate_chain() {
     clear
     print_banner
-    echo -e "${BOLD}  [5] Verify Certificate Chain${RESET}"
+    echo -e "${BOLD}  [6] Verify Certificate Chain${RESET}"
     print_separator
     echo ""
 
-    read -p "  Path to CA certificate (or chain file): " ca_path
+    read -r -p "  Path to CA certificate (or chain file): " ca_path || return 1
     is_cancel "$ca_path" && return
 
-    read -p "  Path to certificate to verify: " cert_path
+    read -r -p "  Path to certificate to verify: " cert_path || return 1
     is_cancel "$cert_path" && return
+
+    read -r -p "  Path to intermediate CA file (optional, Enter to skip): " intermediate_path || return 1
+    is_cancel "$intermediate_path" && return
 
     if [ ! -f "$ca_path" ]; then
         log_error "CA file not found: $ca_path"
@@ -913,13 +1183,24 @@ verify_certificate_chain() {
         pause_menu
         return
     fi
+    if [ -n "$intermediate_path" ] && [ ! -f "$intermediate_path" ]; then
+        log_error "Intermediate CA file not found: $intermediate_path"
+        pause_menu
+        return
+    fi
 
     echo ""
     log_info "Verifying certificate chain..."
-    local result
-    result=$(openssl verify -CAfile "$ca_path" "$cert_path" 2>&1)
+    local verify_cmd=(openssl verify -CAfile "$ca_path")
+    if [ -n "$intermediate_path" ]; then
+        verify_cmd+=(-untrusted "$intermediate_path")
+    fi
+    verify_cmd+=("$cert_path")
+    local result verify_rc
+    result=$("${verify_cmd[@]}" 2>&1)
+    verify_rc=$?
 
-    if echo "$result" | grep -q ": OK"; then
+    if [ "$verify_rc" -eq 0 ]; then
         log_success "Certificate verification PASSED."
         echo -e "  ${DIM}$result${RESET}"
     else
@@ -935,7 +1216,7 @@ verify_certificate_chain() {
 revoke_certificate() {
     clear
     print_banner
-    echo -e "${BOLD}  [6] Revoke Certificate & Generate CRL${RESET}"
+    echo -e "${BOLD}  [7] Revoke Certificate & Generate CRL${RESET}"
     print_separator
     echo ""
 
@@ -948,10 +1229,15 @@ revoke_certificate() {
     echo -e "  ${BOLD}Revoke using:${RESET}"
     echo "    1) Root CA"
     echo "    2) Intermediate CA"
-    read -p "  Select [1/2]: " rev_choice
+    read -r -p "  Select [1/2]: " rev_choice || return 1
 
     case "$rev_choice" in
         1)
+            if [ ! -f "$CA_DIR/openssl.cnf" ]; then
+                log_error "Root CA config not found."
+                pause_menu
+                return
+            fi
             rev_conf="$CA_DIR/openssl.cnf"
             rev_crl="$ROOT_CRL"
             rev_label="Root CA"
@@ -973,7 +1259,7 @@ revoke_certificate() {
             ;;
     esac
 
-    read -p "  Path to certificate to revoke: " cert_path
+    read -r -p "  Path to certificate to revoke: " cert_path || return 1
     is_cancel "$cert_path" && return
 
     if [ ! -f "$cert_path" ]; then
@@ -984,7 +1270,7 @@ revoke_certificate() {
 
     echo ""
     log_warn "You are about to revoke: ${CYAN}$cert_path${RESET}"
-    read -p "  Type 'yes' to confirm revocation: " confirm
+    read -r -p "  Type 'yes' to confirm revocation: " confirm || confirm=""
     if [ "$confirm" != "yes" ]; then
         log_info "Revocation cancelled."
         pause_menu
@@ -1024,22 +1310,30 @@ revoke_certificate() {
 create_pkcs12() {
     clear
     print_banner
-    echo -e "${BOLD}  [7] Create PKCS#12 Bundle (.p12/.pfx)${RESET}"
+    echo -e "${BOLD}  [8] Create PKCS#12 Bundle (.p12/.pfx)${RESET}"
     print_separator
     echo ""
 
-    read -p "  Path to certificate (.crt): " cert_path
+    read -r -p "  Path to certificate (.crt): " cert_path || return 1
     is_cancel "$cert_path" && return
 
-    read -p "  Path to private key (.key): " key_path
+    read -r -p "  Path to private key (.key): " key_path || return 1
     is_cancel "$key_path" && return
 
-    read -p "  Path to CA chain file (optional, Enter to skip): " chain_path
+    read -r -p "  Path to CA chain file (optional, Enter to skip): " chain_path || return 1
     is_cancel "$chain_path" && return
 
-    read -p "  Output filename [bundle.p12]: " out_name
+    read -r -p "  Output filename [bundle.p12]: " out_name || return 1
     is_cancel "$out_name" && return
     out_name="${out_name:-bundle.p12}"
+    # Sanitize: keep only a plain filename (no directory traversal).
+    out_name=$(basename -- "$out_name")
+    out_name=$(printf '%s' "$out_name" | tr -cd 'a-zA-Z0-9._-')
+    if [ -z "$out_name" ] || [ "$out_name" = "." ] || [ "$out_name" = ".." ]; then
+        log_error "Output filename is empty or invalid after sanitization."
+        pause_menu
+        return
+    fi
 
     local out_dir
     if [ -n "$CA_DIR" ]; then
@@ -1056,13 +1350,19 @@ create_pkcs12() {
             return
         fi
     done
+    if [ -n "$chain_path" ] && [ ! -f "$chain_path" ]; then
+        log_error "CA chain file not found: $chain_path"
+        pause_menu
+        return
+    fi
 
     echo ""
     if [ "$DRY_RUN" = true ]; then
         dry_run_print "Would create PKCS#12 bundle at $out_path"
     else
+        confirm_overwrite "$out_path" || { pause_menu; return; }
         local p12_cmd=(openssl pkcs12 -export -out "$out_path" -inkey "$key_path" -in "$cert_path")
-        if [ -n "$chain_path" ] && [ -f "$chain_path" ]; then
+        if [ -n "$chain_path" ]; then
             p12_cmd+=(-certfile "$chain_path")
         fi
 
@@ -1073,6 +1373,7 @@ create_pkcs12() {
             pause_menu
             return
         fi
+        chmod 600 "$out_path"
         record "FILE" "$out_path"
         log_success "PKCS#12 bundle: ${CYAN}$out_path${RESET}"
     fi
@@ -1085,11 +1386,11 @@ create_pkcs12() {
 install_to_trust_store() {
     clear
     print_banner
-    echo -e "${BOLD}  [8] Install CA Certificate to System Trust Store${RESET}"
+    echo -e "${BOLD}  [9] Install CA Certificate to System Trust Store${RESET}"
     print_separator
     echo ""
 
-    read -p "  Path to CA certificate (.crt): " cert_path
+    read -r -p "  Path to CA certificate (.crt): " cert_path || return 1
     is_cancel "$cert_path" && return
 
     if [ ! -f "$cert_path" ]; then
@@ -1098,38 +1399,79 @@ install_to_trust_store() {
         return
     fi
 
-    local cert_basename
-    cert_basename=$(basename "$cert_path")
+    # Only install actual CA certificates (basicConstraints CA:TRUE).
+    if ! openssl x509 -in "$cert_path" -noout >/dev/null 2>&1; then
+        log_error "Not a parseable X.509 certificate: $cert_path"
+        pause_menu
+        return
+    fi
+    if ! openssl x509 -in "$cert_path" -noout -text 2>/dev/null | grep -q "CA:TRUE"; then
+        log_error "Certificate is not a CA certificate (no CA:TRUE): $cert_path"
+        pause_menu
+        return
+    fi
+
+    local cert_basename dest_name
+    cert_basename=$(basename -- "$cert_path")
+    # Trust-store tooling expects a .crt filename; normalize the extension.
+    dest_name="$cert_basename"
+    case "$dest_name" in
+        *.crt) ;;
+        *.pem|*.cer) dest_name="${dest_name%.*}.crt" ;;
+        *) dest_name="${dest_name}.crt" ;;
+    esac
+    if [ "$dest_name" != "$cert_basename" ]; then
+        log_info "Installing as $dest_name (extension normalized for trust store)."
+    fi
 
     echo ""
     if [ "$DRY_RUN" = true ]; then
-        dry_run_print "Would install $cert_basename to system trust store"
+        dry_run_print "Would install $dest_name to system trust store"
     else
+        local dest="" trust_kind=""
         # Debian/Ubuntu
         if [ -d "/usr/local/share/ca-certificates" ]; then
-            local dest="/usr/local/share/ca-certificates/$cert_basename"
-            cp "$cert_path" "$dest"
-            update-ca-certificates 2>&1
-            if [ $? -eq 0 ]; then
-                record "TRUST" "$dest"
-                log_success "Installed to trust store (Debian/Ubuntu): ${CYAN}$dest${RESET}"
-            else
-                log_error "update-ca-certificates failed."
-            fi
+            dest="/usr/local/share/ca-certificates/$dest_name"
+            trust_kind="Debian/Ubuntu"
         # RHEL/CentOS/Fedora
         elif [ -d "/etc/pki/ca-trust/source/anchors" ]; then
-            local dest="/etc/pki/ca-trust/source/anchors/$cert_basename"
-            cp "$cert_path" "$dest"
-            update-ca-trust extract 2>&1
-            if [ $? -eq 0 ]; then
-                record "TRUST" "$dest"
-                log_success "Installed to trust store (RHEL/CentOS): ${CYAN}$dest${RESET}"
-            else
-                log_error "update-ca-trust failed."
-            fi
+            dest="/etc/pki/ca-trust/source/anchors/$dest_name"
+            trust_kind="RHEL/CentOS"
         else
             log_error "Could not determine trust store location for this distribution."
             log_info "Manually copy $cert_path to your system's CA trust directory."
+        fi
+
+        if [ -n "$dest" ]; then
+            confirm_overwrite "$dest" || { pause_menu; return; }
+            # Back up any previous trusted file with this name.
+            if [ -f "$dest" ]; then
+                local trust_backup="$dest.bak.$(date +%Y%m%d%H%M%S)"
+                if cp -a "$dest" "$trust_backup"; then
+                    log_info "Backed up previous trust file to ${CYAN}$trust_backup${RESET}"
+                fi
+            fi
+            if ! cp "$cert_path" "$dest"; then
+                log_error "Failed to copy certificate to $dest"
+            else
+                local update_ok=false
+                if [ "$trust_kind" = "Debian/Ubuntu" ]; then
+                    if command -v update-ca-certificates >/dev/null 2>&1 && update-ca-certificates 2>&1; then
+                        update_ok=true
+                    fi
+                else
+                    if command -v update-ca-trust >/dev/null 2>&1 && update-ca-trust extract 2>&1; then
+                        update_ok=true
+                    fi
+                fi
+                if [ "$update_ok" = true ]; then
+                    record "TRUST" "$dest"
+                    log_success "Installed to trust store ($trust_kind): ${CYAN}$dest${RESET}"
+                else
+                    log_error "Trust store update failed; removing copied file $dest"
+                    rm -f "$dest"
+                fi
+            fi
         fi
     fi
 
@@ -1146,7 +1488,7 @@ show_ca_summary() {
     echo ""
 
     if [ -z "$CA_DIR" ]; then
-        log_warn "CA directory not set. Use option 1 to generate a Root CA first."
+        log_warn "CA directory not set. Use option 1 to generate a Root CA first, or restart with --ca-dir DIR."
         pause_menu
         return
     fi
@@ -1229,17 +1571,47 @@ show_ca_summary() {
 # ==========================================#
 
 main() {
-    check_root
-    install_openssl || exit 1
+    # Help and argument handling happen before any privilege/package work.
+    if [ "$SHOW_HELP" = true ]; then
+        print_usage
+        exit 0
+    fi
 
-    # If --rollback was passed, run rollback and exit
+    # A --ca-dir supplied on the command line is validated up front and
+    # used instead of prompting for the CA directory.
+    if [ -n "$CA_DIR_CLI" ]; then
+        if ! validate_ca_dir "$CA_DIR_CLI"; then
+            exit 2
+        fi
+        CA_DIR="$CA_DIR_CLI"
+        init_ca_paths
+    fi
+
+    # If --rollback was passed, run rollback and exit. Rollback does not
+    # need (or install) OpenSSL first; a real rollback still requires root,
+    # a dry-run rollback does not.
     if [ "$DO_ROLLBACK" = true ]; then
+        if [ "$DRY_RUN" != true ]; then
+            check_root
+        fi
         if [ -z "$CA_DIR" ]; then
             prompt_ca_directory || exit 0
         fi
         do_rollback
-        exit 0
+        exit $?
     fi
+
+    # Interactive menu: root is required to write, but a dry-run-only
+    # session may be started without it (dry-run cannot be toggled off
+    # unless root - see menu option 12).
+    if [ "$DRY_RUN" = true ]; then
+        if [ "$EUID" -ne 0 ]; then
+            log_warn "Not running as root. Allowed only because --dry-run is active."
+        fi
+    else
+        check_root
+    fi
+    install_openssl || exit 1
 
     while true; do
         clear
@@ -1277,7 +1649,7 @@ main() {
             print_separator
         fi
 
-        read -p "  Please choose an option [1-13]: " main_choice
+        read -r -p "  Please choose an option [1-13]: " main_choice || { echo ""; log_warn "End of input received; exiting."; break; }
 
         case $main_choice in
             1) generate_root_ca ;;
@@ -1296,8 +1668,12 @@ main() {
                 ;;
             12)
                 if [ "$DRY_RUN" = true ]; then
-                    DRY_RUN=false
-                    log_success "Dry Run mode DISABLED. Changes will be APPLIED."
+                    if [ "$EUID" -ne 0 ]; then
+                        log_error "Cannot disable Dry Run without root. Re-run with sudo for real changes."
+                    else
+                        DRY_RUN=false
+                        log_success "Dry Run mode DISABLED. Changes will be APPLIED."
+                    fi
                 else
                     DRY_RUN=true
                     log_success "Dry Run mode ENABLED. Changes will only be PRINTED."

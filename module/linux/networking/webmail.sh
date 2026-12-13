@@ -18,9 +18,15 @@ DIM='\033[2m'
 RESET='\033[0m'
 
 DRY_RUN=false
-if [[ "$1" == "--dry-run" ]]; then
+if [[ "${1:-}" == "--dry-run" ]]; then
     DRY_RUN=true
 fi
+
+# Detected values (set in detect_package_manager)
+PKG_MGR=""
+WEB_SVC=""
+WEB_CONF_CMD=""
+WEB_CONF_NOTE=""
 
 log_info()    { echo -e "  ${BLUE}${BOLD}[INFO]${RESET}    $1"; }
 log_success() { echo -e "  ${GREEN}${BOLD}[OK]${RESET}      $1"; }
@@ -76,9 +82,11 @@ backup_file() {
         if [ "$DRY_RUN" = true ]; then
             dry_run_print "Would backup $file to $backup_path"
         else
-            cp "$file" "$backup_path"
+            cp -a "$file" "$backup_path"
             log_info "Backed up $(basename "$file")"
         fi
+    elif [ "$DRY_RUN" = true ] && [ -e "$file" ]; then
+        dry_run_print "Would backup $file (exists)"
     fi
 }
 
@@ -96,12 +104,16 @@ do_rollback() {
     local backups=()
     # BUG FIX: use the same sorted source for both display (nl) and the array
     # so the user's selected number always maps to the correct file.
-    mapfile -t backups < <(ls "$BACKUP_DIR" 2>/dev/null | grep "\.bak\." | sort)
+    mapfile -t backups < <(find "$BACKUP_DIR" -maxdepth 1 -type f -name '*.bak.*' -printf '%f\n' 2>/dev/null | sort)
+    if [ "${#backups[@]}" -eq 0 ]; then
+        log_warn "No backup files (*.bak.*) found in $BACKUP_DIR."
+        return
+    fi
 
     echo -e "  Available Backups:"
     printf '%s\n' "${backups[@]}" | nl
     echo ""
-    read -p "  Enter the number of the backup to restore (or 'c' to cancel): " rb_choice
+    read -r -p "  Enter the number of the backup to restore (or 'c' to cancel): " rb_choice
     if is_cancel "$rb_choice"; then return; fi
 
     if [[ ! "$rb_choice" =~ ^[0-9]+$ ]] || [ "$rb_choice" -lt 1 ] || [ "$rb_choice" -gt "${#backups[@]}" ]; then
@@ -111,36 +123,63 @@ do_rollback() {
 
     local selected_file="${backups[$((rb_choice-1))]}"
     log_info "Selected backup: $selected_file"
-    
-    # Map backup filenames back to original paths
-    # BUG FIX: added Roundcube entries which were previously missing,
-    # making Roundcube config backups unrestorable.
-    local target=""
-    if   [[ "$selected_file" == *"main.cf"* ]];       then target="/etc/postfix/main.cf"
-    elif [[ "$selected_file" == *"10-mail.conf"* ]];  then target="/etc/dovecot/conf.d/10-mail.conf"
-    elif [[ "$selected_file" == *"10-auth.conf"* ]];  then target="/etc/dovecot/conf.d/10-auth.conf"
-    elif [[ "$selected_file" == *"config.inc.php"* ]]; then target="/etc/roundcube/config.inc.php"
-    elif [[ "$selected_file" == *"roundcube"* ]];     then target="/etc/apache2/conf-available/roundcube.conf"
-    fi
 
-    if [ -n "$target" ]; then
-        if [ "$DRY_RUN" = true ]; then
-            dry_run_print "Would restore $selected_file to $target"
-        else
-            cp "$BACKUP_DIR/$selected_file" "$target"
-            log_success "Restored $target"
-        fi 
+    # Map backup filenames back to original paths (based on known backed-up files)
+    local target=""
+    if [[ "$selected_file" == main.cf.bak.* ]]; then
+        target="/etc/postfix/main.cf"
+    elif [[ "$selected_file" == 10-mail.conf.bak.* ]]; then
+        target="/etc/dovecot/conf.d/10-mail.conf"
+    elif [[ "$selected_file" == 10-auth.conf.bak.* ]]; then
+        target="/etc/dovecot/conf.d/10-auth.conf"
+    elif [[ "$selected_file" == config.inc.php.bak.* ]]; then
+        target="/etc/roundcube/config.inc.php"
+    elif [[ "$selected_file" == roundcube.conf.bak.* ]]; then
+        # Common Debian path
+        target="/etc/apache2/conf-available/roundcube.conf"
+    elif [[ "$selected_file" == roundcube.bak.* ]]; then
+        # Common Fedora/RHEL path
+        target="/etc/httpd/conf.d/roundcube.conf"
     else
         log_error "Could not determine target path for $selected_file"
+        return
     fi
+
+    if [ "$DRY_RUN" = true ]; then
+        dry_run_print "Would restore $selected_file to $target"
+        return
+    fi
+
+    if [ ! -f "$BACKUP_DIR/$selected_file" ]; then
+        log_error "Backup file not found: $BACKUP_DIR/$selected_file"
+        return
+    fi
+    local target_dir
+    target_dir=$(dirname "$target")
+    if [ ! -d "$target_dir" ]; then
+        log_error "Target directory does not exist: $target_dir"
+        return
+    fi
+    cp -a "$BACKUP_DIR/$selected_file" "$target"
+    log_success "Restored $target"
 }
 
 # ----------------------------- Environment Detection ---------------------------
 detect_package_manager() {
     if command -v apt >/dev/null 2>&1; then
         PKG_MGR="apt"
+        WEB_SVC="apache2"
+        if command -v a2enconf >/dev/null 2>&1; then
+            WEB_CONF_CMD="a2enconf"
+        else
+            WEB_CONF_CMD=""
+        fi
+        WEB_CONF_NOTE="Roundcube config is typically enabled via a2enconf on Debian/Ubuntu."
     elif command -v dnf >/dev/null 2>&1; then
         PKG_MGR="dnf"
+        WEB_SVC="httpd"
+        WEB_CONF_CMD=""
+        WEB_CONF_NOTE="On Fedora/RHEL, ensure the Roundcube Apache config is enabled (package may place it under /etc/httpd/conf.d/)."
     else
         log_error "Only Debian/Ubuntu (apt) and Fedora/RHEL (dnf) are currently supported."
         exit 1
@@ -159,18 +198,18 @@ setup_webmail() {
     # Step 1: Hostname & Domain
     echo -e "${CYAN}${BOLD}  [Step 1/5] Hostname Configuration${RESET}"
     local mail_hostname mail_domain
-    read -p "  Enter Mail Hostname (e.g. mail.example.com) [mail.lks.id]: " mail_hostname
+    read -r -p "  Enter Mail Hostname (e.g. mail.example.com) [mail.lks.id]: " mail_hostname
     [ -z "$mail_hostname" ] && mail_hostname="mail.lks.id"
-    if is_cancel "$mail_hostname"; then return; fi
+    if is_cancel "$mail_hostname"; then return 0; fi
     # BUG FIX: basic format check - hostname must contain at least one dot
     if [[ "$mail_hostname" != *.* ]]; then
         log_error "Hostname must be a fully qualified domain name (e.g. mail.example.com)."
         return 1
     fi
 
-    read -p "  Enter Mail Domain (e.g. example.com) [lks.id]: " mail_domain
+    read -r -p "  Enter Mail Domain (e.g. example.com) [lks.id]: " mail_domain
     [ -z "$mail_domain" ] && mail_domain="lks.id"
-    if is_cancel "$mail_domain"; then return; fi
+    if is_cancel "$mail_domain"; then return 0; fi
     if [[ "$mail_domain" != *.* ]]; then
         log_error "Domain must contain at least one dot (e.g. example.com)."
         return 1
@@ -179,7 +218,10 @@ setup_webmail() {
     if [ "$DRY_RUN" = true ]; then
         dry_run_print "Would set hostname to $mail_hostname"
     else
-        hostnamectl set-hostname "$mail_hostname"
+        if ! hostnamectl set-hostname "$mail_hostname"; then
+            log_error "Failed to set hostname via hostnamectl."
+            return 1
+        fi
         log_success "Hostname set to $mail_hostname"
     fi
 
@@ -236,25 +278,92 @@ setup_webmail() {
     if [ "$DRY_RUN" = true ]; then
         dry_run_print "Would configure Dovecot Maildir and Auth mechanisms"
     else
-        sed -i 's|^#\?mail_location =.*|mail_location = maildir:~/Maildir|' /etc/dovecot/conf.d/10-mail.conf
-        sed -i 's/^#\?disable_plaintext_auth =.*/disable_plaintext_auth = no/' /etc/dovecot/conf.d/10-auth.conf
-        sed -i 's/^#\?auth_mechanisms =.*/auth_mechanisms = plain login/' /etc/dovecot/conf.d/10-auth.conf
-        systemctl enable dovecot
-        systemctl restart dovecot
+        local dov_mail="/etc/dovecot/conf.d/10-mail.conf"
+        local dov_auth="/etc/dovecot/conf.d/10-auth.conf"
+        if [ ! -f "$dov_mail" ]; then
+            log_error "Missing Dovecot config: $dov_mail"
+            return 1
+        fi
+        if [ ! -f "$dov_auth" ]; then
+            log_error "Missing Dovecot config: $dov_auth"
+            return 1
+        fi
+        if ! sed -i 's|^#\?mail_location =.*|mail_location = maildir:~/Maildir|' "$dov_mail"; then
+            log_error "Failed to update $dov_mail"
+            return 1
+        fi
+        if ! sed -i 's/^#\?disable_plaintext_auth =.*/disable_plaintext_auth = no/' "$dov_auth"; then
+            log_error "Failed to update $dov_auth"
+            return 1
+        fi
+        if ! sed -i 's/^#\?auth_mechanisms =.*/auth_mechanisms = plain login/' "$dov_auth"; then
+            log_error "Failed to update $dov_auth"
+            return 1
+        fi
+        if ! systemctl enable dovecot; then
+            log_warn "Could not enable dovecot service."
+        fi
+        if ! systemctl restart dovecot; then
+            log_error "Failed to restart dovecot."
+            return 1
+        fi
         log_success "Dovecot configured and restarted."
     fi
 
     # Step 5: Roundcube & Apache
     echo -e "\n${CYAN}${BOLD}  [Step 5/5] Enabling Webmail Interface${RESET}"
     if [ "$DRY_RUN" = true ]; then
-        dry_run_print "Would run a2enconf roundcube and restart apache2"
-    else
-        if command -v a2enconf >/dev/null 2>&1; then
-            a2enconf roundcube >/dev/null 2>&1
-            systemctl restart apache2
-            log_success "Roundcube Apache config enabled."
+        if [ "$PKG_MGR" = "apt" ]; then
+            dry_run_print "Would enable Roundcube via a2enconf (if available) and restart apache2"
         else
-            log_warn "a2enconf not found. Manual Apache configuration for Roundcube may be required."
+            dry_run_print "Would ensure Roundcube web config is present and restart httpd ($WEB_CONF_NOTE)"
+        fi
+    else
+        # Back up common Roundcube web config files if present
+        if [ "$PKG_MGR" = "apt" ]; then
+            backup_file "/etc/apache2/conf-available/roundcube.conf"
+            backup_file "/etc/roundcube/config.inc.php"
+        else
+            backup_file "/etc/httpd/conf.d/roundcube.conf"
+            backup_file "/etc/roundcube/config.inc.php"
+        fi
+
+        if [ "$PKG_MGR" = "apt" ]; then
+            if [ -n "$WEB_CONF_CMD" ]; then
+                if a2enconf roundcube; then
+                    if systemctl restart apache2; then
+                        log_success "Roundcube Apache config enabled (apache2 restarted)."
+                    else
+                        log_error "Failed to restart apache2."
+                        return 1
+                    fi
+                else
+                    log_error "Failed to run a2enconf roundcube."
+                    return 1
+                fi
+            else
+                log_warn "a2enconf not found. $WEB_CONF_NOTE"
+            fi
+        else
+            # dnf/httpd: many packages ship /etc/httpd/conf.d/roundcube.conf
+            if [ -f /etc/httpd/conf.d/roundcube.conf ]; then
+                log_info "Found /etc/httpd/conf.d/roundcube.conf"
+            else
+                log_warn "Expected /etc/httpd/conf.d/roundcube.conf not found. $WEB_CONF_NOTE"
+            fi
+            if systemctl list-unit-files --type=service 2>/dev/null | grep -q '^httpd\.service'; then
+                if ! systemctl enable httpd 2>/dev/null; then
+                    log_warn "Could not enable httpd service (may already be enabled)."
+                fi
+                if systemctl restart httpd; then
+                    log_success "httpd restarted."
+                else
+                    log_error "Failed to restart httpd."
+                    return 1
+                fi
+            else
+                log_warn "httpd service not found on this system."
+            fi
         fi
     fi
 
@@ -268,8 +377,14 @@ show_status() {
     print_banner
     echo -e "${BLUE}${BOLD}  [Status] Mail Server Service Health${RESET}"
     print_separator
-    
-    local services=("postfix" "dovecot" "apache2")
+
+    if [ -z "${WEB_SVC:-}" ]; then
+        detect_package_manager >/dev/null 2>&1 || true
+    fi
+    local services=("postfix" "dovecot")
+    if [ -n "${WEB_SVC:-}" ]; then
+        services+=("$WEB_SVC")
+    fi
     for svc in "${services[@]}"; do
         if systemctl is-active --quiet "$svc"; then
             echo -e "  ${CYAN}$svc${RESET} : ${GREEN}RUNNING${RESET}"
