@@ -9,11 +9,14 @@
 #     (Cloudflare, Google, Quad9, OpenDNS, or custom upstream servers)
 #   * Automated config syntax verification (named-checkconf / dnsmasq --test)
 #   * Real-time DNS resolution testing (dig / nslookup / host)
-#   * Safe backup & rollback support
+#   * Safe backup & rollback support (transactional, multi-file restore)
+#   * Atomic config writes (temp file + validate + rename)
 #   * Cancel options in every setup, prompt, and menu
 # ==============================================================================
 
-set -o pipefail
+SCRIPT_VERSION="2.0.0"
+
+set -euo pipefail
 
 # ----------------------------- UI Colors & Formatting -------------------------
 RED='\033[0;31m'
@@ -27,11 +30,23 @@ RESET='\033[0m'
 
 BACKUP_DIR="/var/backups/dns-setup"
 MANIFEST="/var/lib/dns-setup-manifest"
+# Transactional backup/rollback state: backups taken during one setup run
+# share a TXN_ID; rollback restores the newest transaction as a set.
+TXN_ID=""
+TXN_ACTIVE=0
+# Log file (opt-in via --log[=PATH] or DNS_SETUP_LOG env var). Empty = off.
+LOG_FILE="${DNS_SETUP_LOG:-}"
+LOG_TIMESTAMPS=0
+# Failure snapshots for trap-based restore-on-failure (see _on_exit_restore).
+_TXN_SNAPSHOT_FILES=()
+_TXN_BACKUP_FOR=()
+_TXN_COMMITTED=0
 
 # Global variables
 PKG_MANAGER=""
 DISTRO_FAMILY=""
-BIND_PKG=""
+DISTRO_NAME=""
+BIND_PKGS=()
 BIND_SERVICE=""
 BIND_CONF_DIR=""
 BIND_OPTIONS_FILE=""
@@ -41,6 +56,11 @@ DNSMASQ_PKG="dnsmasq"
 DNSMASQ_SERVICE="dnsmasq"
 DNSMASQ_CONF="/etc/dnsmasq.conf"
 DNSMASQ_DIR="/etc/dnsmasq.d"
+# Firewall backend detected lazily by detect_firewall_backend():
+# "firewalld" | "ufw" | "iptables" | "none"
+FIREWALL_BACKEND=""
+# Temp files pending atomic install (cleaned up by the EXIT trap).
+_owned_tmp_files=()
 
 # ----------------------------- UI & Logging Helpers ---------------------------
 
@@ -55,14 +75,153 @@ print_separator() {
     echo -e "${DIM}─────────────────────────────────────────────────────────────────────${RESET}"
 }
 
-log_info()    { echo -e "  ${BLUE}${BOLD}[INFO]${RESET}    $1"; }
-log_success() { echo -e "  ${GREEN}${BOLD}[OK]${RESET}      $1"; }
-log_warn()    { echo -e "  ${YELLOW}${BOLD}[WARN]${RESET}    $1"; }
-log_error()   { echo -e "  ${RED}${BOLD}[ERROR]${RESET}   $1"; }
+log_info()    { echo -e "  ${BLUE}${BOLD}[INFO]${RESET}    $1"; _log_append "INFO" "$1"; }
+log_success() { echo -e "  ${GREEN}${BOLD}[OK]${RESET}      $1"; _log_append "OK" "$1"; }
+log_warn()    { echo -e "  ${YELLOW}${BOLD}[WARN]${RESET}    $1"; _log_append "WARN" "$1"; }
+log_error()   { echo -e "  ${RED}${BOLD}[ERROR]${RESET}   $1"; _log_append "ERROR" "$1"; }
+
+# Append a plain-text copy of a log line to $LOG_FILE (when enabled).
+# Console output is unchanged; the log file never contains ANSI colors.
+_log_append() {
+    local level="$1" msg="$2"
+    [ -n "${LOG_FILE:-}" ] || return 0
+    local ts=""
+    if [ "${LOG_TIMESTAMPS:-0}" = "1" ]; then
+        ts="$(date '+%Y-%m-%d %H:%M:%S') "
+    fi
+    # Best-effort only: logging must never fail the run (set -e safe).
+    { printf '%s[%s] %s\n' "$ts" "$level" "$msg" >> "$LOG_FILE"; } 2>/dev/null || true
+    return 0
+}
+
+# enable_logging PATH [TIMESTAMPS]
+#   Enables the log file, creating parent dirs and writing a header.
+enable_logging() {
+    local path="$1" stamps="${2:-0}"
+    LOG_FILE="$path"
+    LOG_TIMESTAMPS="$stamps"
+    mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
+    {
+        printf '=== dns-setup.sh v%s — %s ===\n' "$SCRIPT_VERSION" "$(date '+%Y-%m-%d %H:%M:%S %z')"
+        printf 'args: %s\n' "${0:-dns-setup.sh} ${*:-}"
+    } >> "$LOG_FILE" 2>/dev/null || true
+    return 0
+}
 
 is_cancel() {
     local val="$1"
     [[ "$val" =~ ^(c|cancel|C|CANCEL|q|quit|Q|QUIT|exit|EXIT)$ ]]
+}
+
+# --- Prompt helpers ------------------------------------------------------------
+# These replace the repeated "read -> if cancel return -> while ! valid ->
+# re-read" blocks. Prompt texts, defaults, and cancel behaviour are unchanged.
+
+# prompt_value PROMPT VARNAME [DEFAULT]
+#   Reads one value. Returns 1 if the user cancelled / EOF (VARNAME empty).
+#   NOTE: the internal buffer is named _pv_input (never "input") because
+#   callers pass var_name="input"; bash vars are dynamically scoped and
+#   printf -v would otherwise overwrite this function's own local.
+prompt_value() {
+    local prompt_text="$1" var_name="$2" default_val="${3:-}"
+    local _pv_input=""
+    if ! read -p "$prompt_text" _pv_input; then
+        # EOF (piped stdin exhausted / Ctrl-D): treat as cancel instead of
+        # spinning forever on an empty, always-invalid value.
+        printf -v "$var_name" '%s' ""
+        return 1
+    fi
+    if is_cancel "$_pv_input"; then
+        printf -v "$var_name" '%s' ""
+        return 1
+    fi
+    if [ -z "$_pv_input" ] && [ -n "$default_val" ]; then
+        _pv_input="$default_val"
+    fi
+    printf -v "$var_name" '%s' "$_pv_input"
+    return 0
+}
+
+# prompt_validated PROMPT VARNAME VALIDATOR_FN ERRMSG [DEFAULT] [PROMPT2]
+#   Reads until VALIDATOR_FN accepts the value (or the user cancels).
+#   PROMPT2 is used on re-prompts (defaults to PROMPT). Empty input falls
+#   back to DEFAULT (if given) before validation, on every attempt.
+#   Returns 1 on cancel.
+prompt_validated() {
+    local prompt_text="$1" var_name="$2" validator="$3" err_msg="$4"
+    local default_val="${5:-}" reprompt_text="${6:-$prompt_text}"
+    # Buffer MUST NOT be named "input": callers pass var_name="input" and
+    # printf -v from prompt_value would hit this local (dynamic scoping),
+    # leaving the validated value stuck at the first (invalid) entry.
+    # The caller's variable is written ONLY after a value validates (or on
+    # cancel, as ""), so a cancelled re-prompt never leaves the first
+    # invalid entry behind in the caller's variable.
+    local _pvd_value=""
+    # First attempt (prompt_value applies the default for empty input).
+    if ! prompt_value "$prompt_text" _pvd_value "$default_val"; then
+        printf -v "$var_name" '%s' ""
+        return 1
+    fi
+    while ! "$validator" "$_pvd_value"; do
+        log_error "$err_msg"
+        local _pvd_next=""
+        if ! prompt_value "$reprompt_text" _pvd_next "$default_val"; then
+            printf -v "$var_name" '%s' ""
+            return 1
+        fi
+        _pvd_value="$_pvd_next"
+    done
+    printf -v "$var_name" '%s' "$_pvd_value"
+    return 0
+}
+
+# prompt_yes_no PROMPT VARNAME [DEFAULT_YES|DEFAULT_NO]
+#   VARNAME ends as "y" or "n". Returns 1 on cancel.
+#   Default (pressing Enter) depends on the third argument.
+prompt_yes_no() {
+    local prompt_text="$1" var_name="$2" default_ans="${3:-yes}"
+    local _yn_input=""
+    if ! read -p "$prompt_text" _yn_input; then
+        printf -v "$var_name" '%s' ""
+        return 1
+    fi
+    if is_cancel "$_yn_input"; then
+        printf -v "$var_name" '%s' ""
+        return 1
+    fi
+    if [ -z "$_yn_input" ]; then
+        if [ "$default_ans" = "no" ]; then
+            printf -v "$var_name" '%s' "n"
+        else
+            printf -v "$var_name" '%s' "y"
+        fi
+        return 0
+    fi
+    if [[ "$_yn_input" =~ ^(y|Y|yes|Yes|YES)$ ]]; then
+        printf -v "$var_name" '%s' "y"
+    else
+        printf -v "$var_name" '%s' "n"
+    fi
+    return 0
+}
+
+# prompt_choice PROMPT VARNAME
+#   Reads a menu choice verbatim. Returns 1 on cancel (incl. "0" handled by
+#   the caller where "0" means cancel is fine, but callers that treat "0"
+#   specially should NOT use this). For plain choices only.
+prompt_choice() {
+    local prompt_text="$1" var_name="$2"
+    local _pc_input=""
+    if ! read -p "$prompt_text" _pc_input; then
+        printf -v "$var_name" '%s' ""
+        return 1
+    fi
+    if is_cancel "$_pc_input"; then
+        printf -v "$var_name" '%s' ""
+        return 1
+    fi
+    printf -v "$var_name" '%s' "$_pc_input"
+    return 0
 }
 
 is_valid_ipv4() {
@@ -75,10 +234,90 @@ is_valid_ipv4() {
     return 0
 }
 
-# Validate a domain-ish name (zone name)
+# Validate a domain-ish name (zone name). Allows a trailing dot
+# (FQDN form) and single-label LAN zones such as "corp" or "localhost".
 is_valid_zone_name() {
     local z="$1"
-    [[ "$z" =~ ^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$ ]]
+    z="${z%.}"
+    [ -n "$z" ] || return 1
+    # single label (e.g. corp, localhost)
+    if [[ "$z" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ ]]; then
+        return 0
+    fi
+    [[ "$z" =~ ^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ ]] && \
+    [[ "$z" =~ \. ]] && \
+    [[ ! "$z" =~ ^[0-9.]+$ ]]
+}
+
+# Validate a single hostname label (no dots/spaces/semicolons).
+# Used for the NS hostname and per-host A-record names entered for a zone.
+is_valid_hostname_label() {
+    local h="$1"
+    [[ "$h" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ ]]
+}
+
+# IPv6 validation (full and ::-compressed forms, optional zone-id rejected).
+# Checks character set, at most one "::", valid 1-4-hex-digit groups, and
+# that the total group count is correct (8 uncompressed; <8 compressed).
+is_valid_ipv6() {
+    local ip="$1"
+    [ -n "$ip" ] || return 1
+    case "$ip" in
+        *%*|*:::*|*[!0-9a-fA-F:]*) return 1 ;;
+    esac
+    # Count "::" occurrences (must be 0 or 1).
+    local tmp="$ip" dbl=0
+    while [[ "$tmp" == *"::"* ]]; do
+        dbl=$((dbl+1))
+        tmp="${tmp#*::}"
+        [ "$dbl" -gt 1 ] && return 1
+    done
+    # Split around "::" (if present), validate each group, count groups.
+    local left="" right="" groups=0 g=""
+    if [ "$dbl" -eq 1 ]; then
+        left="${ip%%::*}"
+        right="${ip#*::}"
+        # A single ":" adjacent to "::" (e.g. "1:::2" or ":1::2") is invalid;
+        # "::: " already rejected above; also reject leading/trailing single
+        # colon on either side.
+        case "$left" in *:|*::) return 1 ;; esac
+        case "$right" in :*|*::) return 1 ;; esac
+        # "::" alone, "::1", "1::" are all valid with 0 groups on one side.
+        if [ -n "$left" ]; then
+            local IFS=':'
+            for g in $left; do
+                [[ "$g" =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
+                groups=$((groups+1))
+            done
+            unset IFS
+        fi
+        if [ -n "$right" ]; then
+            local IFS=':'
+            for g in $right; do
+                [[ "$g" =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
+                groups=$((groups+1))
+            done
+            unset IFS
+        fi
+        # "::" compresses at least one group of zeros, so total must be < 8
+        # (e.g. "1:2:3:4:5:6:7::" = 7 groups is ok; 8 groups + "::" is not).
+        [ "$groups" -lt 8 ] || return 1
+        return 0
+    fi
+    # No compression: exactly 8 groups, no empty groups.
+    case "$ip" in :*|*:) return 1 ;; esac
+    local IFS=':'
+    for g in $ip; do
+        [[ "$g" =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
+        groups=$((groups+1))
+    done
+    unset IFS
+    [ "$groups" -eq 8 ] || return 1
+    return 0
+}
+
+is_valid_ip() {
+    is_valid_ipv4 "$1" || is_valid_ipv6 "$1"
 }
 
 # ----------------------------- Environment & Distro Detection -----------------
@@ -93,46 +332,509 @@ check_privileges() {
     fi
 }
 
+# Read ID / ID_LIKE / PRETTY_NAME from /etc/os-release (when present).
+# Echoes "id id_like pretty_name" on one line (values may contain spaces
+# in PRETTY_NAME, so callers must parse carefully — we only need ID/ID_LIKE
+# for detection; PRETTY_NAME is informational).
+_os_release_value() {
+    local key="$1"
+    [ -r /etc/os-release ] || return 0
+    local line=""
+    line="$(grep -E "^${key}=" /etc/os-release 2>/dev/null | head -n 1 | cut -d= -f2-)"
+    # Strip surrounding quotes if any.
+    line="${line%\"}"; line="${line#\"}"
+    line="${line%\'}"; line="${line#\'}"
+    printf '%s' "$line"
+}
+
 detect_environment() {
     check_privileges
 
-    if command -v apt-get &> /dev/null; then
-        PKG_MANAGER="apt-get"
-        DISTRO_FAMILY="debian"
-        BIND_PKG="bind9 bind9-utils dnsutils"
-        BIND_SERVICE="bind9"
-        BIND_CONF_DIR="/etc/bind"
-        BIND_OPTIONS_FILE="/etc/bind/named.conf.options"
-    elif command -v dnf &> /dev/null; then
-        PKG_MANAGER="dnf"
-        DISTRO_FAMILY="redhat"
-        BIND_PKG="bind bind-utils"
-        BIND_SERVICE="named"
-        BIND_CONF_DIR="/etc"
-        BIND_OPTIONS_FILE="/etc/named.conf"
-    else
-        log_error "Supported package manager not found (apt-get, dnf required)."
-        exit 1
+    # Prefer /etc/os-release identity; fall back to package-manager presence
+    # only when os-release is missing/unrecognised. This avoids mis-detecting
+    # a host that merely has both apt-get and dnf installed.
+    local os_id="" os_like=""
+    os_id="$(_os_release_value ID)"
+    os_like="$(_os_release_value ID_LIKE)"
+    DISTRO_NAME="$(_os_release_value PRETTY_NAME)"
+    [ -z "$DISTRO_NAME" ] && DISTRO_NAME="${os_id:-unknown}"
+
+    local family=""
+    case " ${os_id} ${os_like} " in
+        *" debian "*|*" ubuntu "*|*" raspbian "*|*" linuxmint "*|*" kali "*)
+            family="debian" ;;
+        *" rhel "*|*" rocky "*|*" centos "*|*" fedora "*|*" almalinux "*|*" oracle "*|*" alma "*)
+            family="redhat" ;;
+        *" sles "*|*" suse "*|*" opensuse "*)
+            family="redhat" ;;
+    esac
+
+    if [ -z "$family" ]; then
+        # Fallback (unchanged legacy behaviour): probe package managers.
+        if command -v apt-get &> /dev/null; then
+            family="debian"
+        elif command -v dnf &> /dev/null; then
+            family="redhat"
+        fi
     fi
 
-    ZONES_DB_DIR="${BIND_CONF_DIR}/zones"
-    NAMED_LOCAL_FILE="${BIND_CONF_DIR}/named.conf.local"
+    case "$family" in
+        debian)
+            PKG_MANAGER="apt-get"
+            DISTRO_FAMILY="debian"
+            BIND_PKGS=(bind9 bind9-utils dnsutils)
+            BIND_SERVICE="bind9"
+            BIND_CONF_DIR="/etc/bind"
+            BIND_OPTIONS_FILE="/etc/bind/named.conf.options"
+            ZONES_DB_DIR="/etc/bind/zones"
+            NAMED_LOCAL_FILE="/etc/bind/named.conf.local"
+            ;;
+        redhat)
+            PKG_MANAGER="dnf"
+            DISTRO_FAMILY="redhat"
+            BIND_PKGS=(bind bind-utils)
+            BIND_SERVICE="named"
+            BIND_CONF_DIR="/etc"
+            BIND_OPTIONS_FILE="/etc/named.conf"
+            # RHEL-family (RHEL/Rocky/Fedora) differs from Debian: there is no
+            # named.conf.local shipped or included by default, and zone DB files
+            # live in /var/named (the options directory, SELinux named_zone_t),
+            # not under /etc.
+            ZONES_DB_DIR="/var/named"
+            NAMED_LOCAL_FILE="/etc/named.conf.local"
+            ;;
+        *)
+            log_error "Unsupported distribution (os-release ID='${os_id}' ID_LIKE='${os_like}'); apt-get or dnf required."
+            exit 1
+            ;;
+    esac
 
-    mkdir -p "$BACKUP_DIR" 2>/dev/null || true
+    # Only create backup state on demand (in backup_file) so read-only
+    # commands (--status/--config/--help) don't touch the filesystem.
     mkdir -p "$(dirname "$MANIFEST")" 2>/dev/null || true
-    touch "$MANIFEST" 2>/dev/null || true
+}
+
+# RHEL-family (RHEL/Rocky/Fedora) does not ship named.conf.local and stock
+# /etc/named.conf never includes it. Create the file if missing and make
+# sure /etc/named.conf pulls it in, otherwise any zone registered in it
+# would silently never load.
+ensure_named_local_file() {
+    local include_path="$NAMED_LOCAL_FILE"
+
+    if [ ! -f "$NAMED_LOCAL_FILE" ]; then
+        mkdir -p "$(dirname "$NAMED_LOCAL_FILE")" 2>/dev/null || true
+        local empty_tmp=""
+        make_tmp_for "$NAMED_LOCAL_FILE" empty_tmp || {
+            log_error "Failed to create ${NAMED_LOCAL_FILE}."
+            return 1
+        }
+        : > "$empty_tmp" || {
+            log_error "Failed to create ${NAMED_LOCAL_FILE}."
+            return 1
+        }
+        atomic_install "$empty_tmp" "$NAMED_LOCAL_FILE" || {
+            log_error "Failed to create ${NAMED_LOCAL_FILE}."
+            return 1
+        }
+        log_info "Created ${NAMED_LOCAL_FILE}."
+    fi
+
+    if [ "$DISTRO_FAMILY" = "redhat" ]; then
+        # BIND_CONFIG_FILE env var can point at a non-default master config.
+        local master_conf="${BIND_CONFIG_FILE:-/etc/named.conf}"
+        if [ ! -f "$master_conf" ]; then
+            log_warn "Master config ${master_conf} not found; cannot ensure include of ${include_path}."
+            return 0
+        fi
+        if ! grep -q "include.*\"${include_path}\"" "$master_conf" 2>/dev/null; then
+            backup_file "$master_conf"
+            append_include_atomic "$master_conf" "$include_path" || return 1
+            log_success "Added include for ${include_path} to ${master_conf}."
+        fi
+    fi
+    return 0
+}
+
+# Zone DB files must be readable by the named user and, on RHEL-family
+# systems, carry the named_zone_t SELinux context or the confined named
+# service will fail to load them ("permission denied" on /var/named files
+# created without the correct label).
+fixup_zone_file() {
+    local f="$1"
+
+    # Debian: bind9 user/group. RHEL-family: "named" user (also the group).
+    local bind_group="$BIND_SERVICE"
+    if chown "$BIND_SERVICE:$bind_group" "$f" 2>/dev/null; then
+        :
+    else
+        # Fall back to the distro family defaults.
+        if [ "$DISTRO_FAMILY" = "debian" ]; then
+            chown bind9:bind "$f" 2>/dev/null || true
+        else
+            chown named:named "$f" 2>/dev/null || true
+        fi
+    fi
+    chmod 644 "$f" 2>/dev/null || true
+
+    if command -v restorecon &> /dev/null; then
+        restorecon -v "$f" 2>/dev/null || true
+    fi
+    # If restorecon could not label it (e.g. file created before any policy
+    # entry existed), force the zone type used under /var/named.
+    if command -v getenforce &> /dev/null && [ "$(getenforce)" != "Disabled" ] &&
+       [ "$DISTRO_FAMILY" = "redhat" ]; then
+        if command -v chcon &> /dev/null; then
+            chcon -t named_zone_t "$f" 2>/dev/null || true
+        fi
+    fi
+}
+
+# --- Transactional backup / rollback -------------------------------------------
+# Every setup run that modifies files opens a transaction (txn_begin).
+# backup_file() records entries as "txn_id|original|backup" in the manifest
+# (legacy 2-field lines "original|backup" are still understood on read).
+# Rollback then restores a whole transaction as a set, atomically per file.
+# On failure, the EXIT trap restores pre-transaction snapshots (see below).
+
+txn_begin() {
+    TXN_ID="$(date '+%Y%m%d_%H%M%S')_$$"
+    TXN_ACTIVE=1
+    _TXN_COMMITTED=0
+    _TXN_SNAPSHOT_FILES=()
+    _TXN_BACKUP_FOR=()
+    return 0
+}
+
+# txn_commit: mark the transaction successful (disables trap-restore).
+txn_commit() {
+    _TXN_COMMITTED=1
+    TXN_ACTIVE=0
+    return 0
+}
+
+# txn_abort_quiet: abandon transaction bookkeeping without restoring
+# (used when the caller already handled the failure explicitly).
+txn_abort_quiet() {
+    _TXN_COMMITTED=1
+    TXN_ACTIVE=0
+    return 0
+}
+
+# _txn_snapshot_for FILE
+#   Before a file in an active transaction is first modified, snapshot its
+#   current content (or record its absence) so the EXIT trap can restore it
+#   if the setup later fails. Snapshots live in $BACKUP_DIR/.txn-<id>/.
+_txn_snapshot_for() {
+    local file="$1"
+    [ "${TXN_ACTIVE:-0}" = "1" ] || return 0
+    local orig=""
+    orig="$file"
+    local snap_dir="${BACKUP_DIR}/.txn-${TXN_ID}"
+    mkdir -p "$snap_dir" 2>/dev/null || true
+    # De-duplicate: only snapshot each original once per transaction.
+    local existing=""
+    for existing in "${_TXN_BACKUP_FOR[@]:-}"; do
+        [ "$existing" = "$orig" ] && return 0
+    done
+    _TXN_BACKUP_FOR+=("$orig")
+    local snap_path="${snap_dir}/$(basename "$orig").snap"
+    if [ -f "$orig" ]; then
+        cp "$orig" "$snap_path" 2>/dev/null || true
+        _TXN_SNAPSHOT_FILES+=("$snap_path")
+    else
+        # Record absence so trap-restore can remove a file we created.
+        : > "${snap_path}.absent" 2>/dev/null || true
+        _TXN_SNAPSHOT_FILES+=("${snap_path}.absent")
+    fi
+    return 0
+}
+
+# _restore_txn_snapshots
+#   Restore every snapshot taken in the active transaction (best effort).
+#   Called by the EXIT trap when a transaction started but never committed.
+_restore_txn_snapshots() {
+    [ "${TXN_ACTIVE:-0}" = "1" ] || return 0
+    [ "${_TXN_COMMITTED:-0}" = "1" ] && return 0
+    local snap_dir="${BACKUP_DIR}/.txn-${TXN_ID}"
+    [ -n "${TXN_ID:-}" ] || return 0
+    [ -d "$snap_dir" ] || return 0
+    local orig="" snap=""
+    for orig in "${_TXN_BACKUP_FOR[@]:-}"; do
+        [ -n "$orig" ] || continue
+        snap="${snap_dir}/$(basename "$orig").snap"
+        if [ -f "${snap}.absent" ]; then
+            rm -f "$orig" 2>/dev/null || true
+        elif [ -f "$snap" ]; then
+            cp "$snap" "$orig" 2>/dev/null || true
+        fi
+    done
+    return 0
+}
+
+# _cleanup_txn_snapshots: remove snapshot dir (on commit or after restore).
+_cleanup_txn_snapshots() {
+    [ -n "${TXN_ID:-}" ] || return 0
+    rm -rf "${BACKUP_DIR}/.txn-${TXN_ID}" 2>/dev/null || true
+    return 0
 }
 
 backup_file() {
     local file="$1"
     if [ -f "$file" ]; then
+        mkdir -p "$BACKUP_DIR" "$(dirname "$MANIFEST")" 2>/dev/null || true
+        _txn_snapshot_for "$file"
         local timestamp
         timestamp="$(date +%Y%m%d_%H%M%S)"
         local backup_path="${BACKUP_DIR}/$(basename "$file").bak_${timestamp}"
         cp "$file" "$backup_path"
-        echo "${file}|${backup_path}" >> "$MANIFEST"
+        if [ "${TXN_ACTIVE:-0}" = "1" ] && [ -n "${TXN_ID:-}" ]; then
+            echo "${TXN_ID}|${file}|${backup_path}" >> "$MANIFEST"
+        else
+            echo "${file}|${backup_path}" >> "$MANIFEST"
+        fi
         log_info "Backed up $(basename "$file") to ${backup_path}"
     fi
+}
+
+# read_manifest_entries
+#   Prints normalized "txn_id|original|backup" lines for every manifest
+#   entry whose backup file still exists. Legacy 2-field lines get an
+#   empty txn_id. Used by rollback listing and --config.
+read_manifest_entries() {
+    [ -s "$MANIFEST" ] || return 0
+    local line="" f1="" f2="" f3=""
+    while IFS='|' read -r f1 f2 f3 || [ -n "$f1" ]; do
+        [ -n "$f1" ] || continue
+        if [ -n "${f3:-}" ]; then
+            # 3-field: txn|orig|backup
+            [ -f "$f3" ] && printf '%s|%s|%s\n' "$f1" "$f2" "$f3"
+        else
+            # 2-field legacy: orig|backup
+            [ -f "$f2" ] && printf '|%s|%s\n' "$f1" "$f2"
+        fi
+    done < "$MANIFEST"
+    return 0
+}
+
+# --- Atomic config writes --------------------------------------------------------
+# Pattern: write to a temp file in the SAME directory as the target, validate
+# it, then rename over the target. A crash/interrupt mid-write can never leave
+# a half-written live config. Temp files are removed by the EXIT trap.
+
+_cleanup_tmp_files() {
+    local f
+    for f in "${_owned_tmp_files[@]:-}"; do
+        [ -n "$f" ] && rm -f "$f" 2>/dev/null
+    done
+}
+
+# Combined EXIT handler: restore-on-failure for an uncommitted transaction,
+# clean up snapshots, then remove leftover temp files. Preserves exit status.
+_on_exit_restore() {
+    local rc=$?
+    # Only restore when a transaction is active, uncommitted, and the
+    # run is actually failing (non-zero exit). Normal `return 1` flows
+    # from setup functions also land here via the caller's exit path;
+    # interactive menu returns (rc 0) never trigger a restore.
+    if [ "${TXN_ACTIVE:-0}" = "1" ] && [ "${_TXN_COMMITTED:-0}" != "1" ] && [ "$rc" -ne 0 ]; then
+        _restore_txn_snapshots || true
+    fi
+    _cleanup_txn_snapshots || true
+    _cleanup_tmp_files || true
+    return "$rc"
+}
+trap _on_exit_restore EXIT
+
+# make_tmp_for TARGET RESULT_VAR
+#   Creates a fresh temp file next to TARGET, registers it for EXIT-trap
+#   cleanup, and stores its path in RESULT_VAR. Must NOT be called via
+#   $(...) command substitution: the registry append would be lost in the
+#   subshell and failed validations would leak temp files.
+make_tmp_for() {
+    local target="$1" result_var="$2"
+    # Internal temp MUST NOT be named "tmp": append_include_atomic passes
+    # result_var="tmp" and a local "tmp" here would shadow the caller's
+    # variable under dynamic scoping (printf -v would hit the wrong one).
+    local dir _mt_tmp
+    dir="$(dirname "$target")"
+    mkdir -p "$dir" 2>/dev/null || true
+    _mt_tmp="$(mktemp "${dir}/.dns-setup.XXXXXX")" || return 1
+    _owned_tmp_files+=("$_mt_tmp")
+    printf -v "$result_var" '%s' "$_mt_tmp"
+    return 0
+}
+
+# atomic_install TMP TARGET
+#   Renames TMP over TARGET (same filesystem -> atomic). Preserves the
+#   target's ownership/mode when the target already exists; otherwise 0644.
+atomic_install() {
+    local tmp="$1" target="$2"
+    local dir
+    dir="$(dirname "$target")"
+    mkdir -p "$dir" 2>/dev/null || true
+    if [ -f "$target" ]; then
+        # Preserve existing ownership/mode on the replacement.
+        chmod --reference="$target" "$tmp" 2>/dev/null || chmod 644 "$tmp" 2>/dev/null || true
+        chown --reference="$target" "$tmp" 2>/dev/null || true
+    else
+        chmod 644 "$tmp" 2>/dev/null || true
+    fi
+    if ! mv -f "$tmp" "$target"; then
+        log_error "Failed to install ${target}."
+        return 1
+    fi
+    # Drop the temp from the cleanup registry (it no longer exists there).
+    local kept=() f
+    for f in "${_owned_tmp_files[@]:-}"; do
+        [ "$f" != "$tmp" ] && kept+=("$f")
+    done
+    _owned_tmp_files=()
+    [ "${#kept[@]}" -gt 0 ] && _owned_tmp_files+=("${kept[@]}")
+    return 0
+}
+
+# append_include_atomic MASTER INCLUDE_PATH
+#   Appends an include line to MASTER via temp+rename (no-op if present).
+append_include_atomic() {
+    local master="$1" include_path="$2"
+    if grep -q "include.*\"${include_path}\"" "$master" 2>/dev/null; then
+        return 0
+    fi
+    local tmp=""
+    make_tmp_for "$master" tmp || return 1
+    cat "$master" > "$tmp" || return 1
+    printf '\ninclude "%s";\n' "$include_path" >> "$tmp" || return 1
+    atomic_install "$tmp" "$master"
+}
+
+# --- Firewall detection ----------------------------------------------------------
+# Detect (never install) the host firewall so setups can warn/offer to open
+# port 53. Detection only checks for tools + running services; it changes
+# nothing on the system.
+
+detect_firewall_backend() {
+    if [ -n "${FIREWALL_BACKEND:-}" ]; then
+        printf '%s' "$FIREWALL_BACKEND"
+        return 0
+    fi
+    local backend="none"
+    if command -v firewall-cmd &> /dev/null; then
+        backend="firewalld"
+    elif command -v ufw &> /dev/null; then
+        backend="ufw"
+    elif command -v iptables &> /dev/null; then
+        backend="iptables"
+    fi
+    FIREWALL_BACKEND="$backend"
+    printf '%s' "$backend"
+}
+
+# firewall_port53_open -> 0 if port 53 is reachable by the detected backend.
+firewall_port53_open() {
+    local backend
+    backend="$(detect_firewall_backend)"
+    case "$backend" in
+        firewalld)
+            # firewalld not even running -> not filtering (open).
+            if ! systemctl is-active --quiet firewalld 2>/dev/null; then
+                [ "$(systemctl is-active firewalld 2>/dev/null)" != "active" ] && return 0
+            fi
+            firewall-cmd --query-service=dns &> /dev/null && return 0
+            # Also accept an explicit port rule.
+            firewall-cmd --query-port=53/udp &> /dev/null && return 0
+            firewall-cmd --query-port=53/tcp &> /dev/null && return 0
+            return 1
+            ;;
+        ufw)
+            if ! ufw status 2>/dev/null | grep -qi "^Status: active"; then
+                return 0
+            fi
+            ufw status 2>/dev/null | grep -Eq '53/(udp|tcp)' && return 0
+            return 1
+            ;;
+        iptables)
+            # Heuristic only: an INPUT rule mentioning dport 53 means opened;
+            # otherwise report "unknown" as open to avoid false alarms.
+            if iptables -C INPUT -p udp --dport 53 -j ACCEPT 2>/dev/null; then
+                return 0
+            fi
+            return 0
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+}
+
+# warn_firewall_port53 [action_hint]
+#   Prints WARN lines when a detected+active firewall likely blocks port 53.
+#   Returns 1 when a warning was printed, 0 otherwise. Changes nothing.
+warn_firewall_port53() {
+    local backend
+    backend="$(detect_firewall_backend)"
+    [ "$backend" = "none" ] && return 0
+    if firewall_port53_open; then
+        return 0
+    fi
+    log_warn "Firewall (${backend}) appears to block DNS port 53."
+    case "$backend" in
+        firewalld)
+            log_warn "  Allow it with: firewall-cmd --permanent --add-service=dns && firewall-cmd --reload"
+            ;;
+        ufw)
+            log_warn "  Allow it with: ufw allow 53/udp && ufw allow 53/tcp"
+            ;;
+        iptables)
+            log_warn "  Allow it with: iptables -I INPUT -p udp --dport 53 -j ACCEPT (and tcp)"
+            ;;
+    esac
+    return 1
+}
+
+# offer_open_firewall_port53
+#   After a successful setup, if port 53 looks blocked, offer (with cancel)
+#   to open it using the detected backend. Never installs packages.
+offer_open_firewall_port53() {
+    local backend
+    backend="$(detect_firewall_backend)"
+    [ "$backend" = "none" ] && return 0
+    firewall_port53_open && return 0
+
+    log_warn "DNS port 53 appears blocked by ${backend}."
+    local ans=""
+    if ! prompt_yes_no "  Open port 53 (udp+tcp) in ${backend} now? [Y/n/c]: " ans "yes"; then
+        log_warn "Skipped (cancelled). Remote clients may not reach this DNS server."
+        return 0
+    fi
+    if [ "$ans" != "y" ]; then
+        log_warn "Skipped. Remote clients may not reach this DNS server."
+        return 0
+    fi
+    case "$backend" in
+        firewalld)
+            if firewall-cmd --permanent --add-service=dns &> /dev/null && \
+               firewall-cmd --reload &> /dev/null; then
+                log_success "Opened DNS service (port 53) in firewalld."
+            else
+                log_error "Failed to open port 53 in firewalld. Run manually:"
+                log_error "  firewall-cmd --permanent --add-service=dns && firewall-cmd --reload"
+            fi
+            ;;
+        ufw)
+            if ufw allow 53/udp &> /dev/null && ufw allow 53/tcp &> /dev/null; then
+                log_success "Opened port 53 (udp+tcp) in ufw."
+            else
+                log_error "Failed to open port 53 in ufw. Run manually: ufw allow 53/udp && ufw allow 53/tcp"
+            fi
+            ;;
+        iptables)
+            log_warn "iptables backend: add rules manually, e.g.:"
+            log_warn "  iptables -I INPUT -p udp --dport 53 -j ACCEPT"
+            log_warn "  iptables -I INPUT -p tcp --dport 53 -j ACCEPT"
+            log_warn "  (persist with your distro's iptables-save mechanism)"
+            ;;
+    esac
+    return 0
 }
 
 # ----------------------------- Package Installation ---------------------------
@@ -165,7 +867,7 @@ install_dnsmasq() {
 
 install_bind9() {
     echo -e "  ${DIM}Tip: Type 'c' or 'cancel' to return to the menu.${RESET}\n"
-    read -p "  Proceed with installing BIND9 (${BIND_PKG}) via ${PKG_MANAGER}? [Y/n/c]: " confirm
+    read -p "  Proceed with installing BIND9 (${BIND_PKGS[*]:-}) via ${PKG_MANAGER}? [Y/n/c]: " confirm
     if is_cancel "$confirm" || [[ "$confirm" =~ ^[Nn]$ ]]; then
         log_warn "Installation cancelled by user."
         return 1
@@ -175,9 +877,9 @@ install_bind9() {
     local install_rc=0
     case "$PKG_MANAGER" in
         apt-get)
-            apt-get update -y && apt-get install -y $BIND_PKG || install_rc=$? ;;
+            apt-get update -y && apt-get install -y "${BIND_PKGS[@]}" || install_rc=$? ;;
         dnf)
-            dnf install -y $BIND_PKG || install_rc=$? ;;
+            dnf install -y "${BIND_PKGS[@]}" || install_rc=$? ;;
     esac
 
     if [ $install_rc -eq 0 ]; then
@@ -191,6 +893,12 @@ install_bind9() {
 
 # ----------------------------- Upstream DNS Presets ---------------------------
 
+# Map an IPv6 literal to the token BIND/dnsmasq expect in config files.
+# BIND wants the bare address; dnsmasq wants server=<addr> (bare too).
+dns_ip_token() {
+    printf '%s' "$1"
+}
+
 select_upstream_dns() {
     echo ""
     echo -e "${BOLD}  Select upstream Internet DNS servers to forward to:${RESET}"
@@ -201,9 +909,11 @@ select_upstream_dns() {
     echo "    5) Custom Upstream IPs   (Specify your own public DNS servers)"
     echo "    0) Cancel"
     echo ""
-    read -p "  Enter choice [1-5, default: 1, or 'c' to cancel]: " dns_choice
-
-    if is_cancel "$dns_choice" || [ "$dns_choice" = "0" ]; then
+    if ! prompt_choice "  Enter choice [1-5, default: 1, or 'c' to cancel]: " dns_choice; then
+        log_warn "Upstream DNS selection cancelled."
+        return 1
+    fi
+    if [ "$dns_choice" = "0" ]; then
         log_warn "Upstream DNS selection cancelled."
         return 1
     fi
@@ -224,29 +934,23 @@ select_upstream_dns() {
         5)
             DNS_PROVIDER_NAME="Custom DNS"
             echo ""
-            read -p "  Enter primary DNS IP (or 'c' to cancel): " custom_dns1
-            if is_cancel "$custom_dns1"; then
+            if ! prompt_validated "  Enter primary DNS IP (or 'c' to cancel): " custom_dns1 \
+                    is_valid_ip "Invalid IP address (IPv4 or IPv6 expected)."; then
                 log_warn "Upstream DNS configuration cancelled."
                 return 1
             fi
-            while ! is_valid_ipv4 "$custom_dns1"; do
-                log_error "Invalid IPv4 address."
-                read -p "  Enter primary DNS IP (or 'c' to cancel): " custom_dns1
-                if is_cancel "$custom_dns1"; then
+
+            if ! prompt_value "  Enter secondary DNS IP (optional, press Enter to skip, or 'c' to cancel): " custom_dns2; then
+                log_warn "Upstream DNS configuration cancelled."
+                return 1
+            fi
+            while [ -n "$custom_dns2" ] && ! is_valid_ip "$custom_dns2"; do
+                log_error "Invalid IP address (IPv4 or IPv6 expected, or press Enter to skip)."
+                if ! prompt_value "  Enter secondary DNS IP (optional, press Enter to skip, or 'c' to cancel): " custom_dns2; then
                     log_warn "Upstream DNS configuration cancelled."
                     return 1
                 fi
             done
-
-            read -p "  Enter secondary DNS IP (optional, press Enter to skip, or 'c' to cancel): " custom_dns2
-            if is_cancel "$custom_dns2"; then
-                log_warn "Upstream DNS configuration cancelled."
-                return 1
-            fi
-            if [ -n "$custom_dns2" ] && ! is_valid_ipv4 "$custom_dns2"; then
-                log_warn "Secondary IP invalid, skipping secondary."
-                custom_dns2=""
-            fi
 
             UPSTREAM_SERVERS=("$custom_dns1")
             [ -n "$custom_dns2" ] && UPSTREAM_SERVERS+=("$custom_dns2")
@@ -266,6 +970,7 @@ select_upstream_dns() {
 # ----------------------------- Internet Resolve Mode Setup --------------------
 
 setup_internet_resolve_bind9() {
+    txn_begin
     log_info "Configuring BIND9 in Internet Resolve-Only mode (Forwarder)..."
     echo -e "  ${DIM}Tip: Type 'c' or 'cancel' at any prompt to abort.${RESET}\n"
 
@@ -285,9 +990,11 @@ setup_internet_resolve_bind9() {
     echo "    3) Localhost only (127.0.0.1)"
     echo "    0) Cancel"
     echo ""
-    read -p "  Enter choice [1-3, default: 1, or 'c' to cancel]: " acl_choice
-
-    if is_cancel "$acl_choice" || [ "$acl_choice" = "0" ]; then
+    if ! prompt_choice "  Enter choice [1-3, default: 1, or 'c' to cancel]: " acl_choice; then
+        log_warn "Configuration cancelled by user. No changes made."
+        return 1
+    fi
+    if [ "$acl_choice" = "0" ]; then
         log_warn "Configuration cancelled by user. No changes made."
         return 1
     fi
@@ -295,6 +1002,17 @@ setup_internet_resolve_bind9() {
     local acl_block=""
     case "$acl_choice" in
         2)
+            log_warn "WARNING: 'any' creates an OPEN recursive resolver."
+            log_warn "Anyone on the internet can use this server to attack others (DNS amplification)."
+            local open_confirm=""
+            if ! prompt_yes_no "  Continue with open resolver? [y/N/c]: " open_confirm "no"; then
+                log_warn "Configuration cancelled by user. No changes made."
+                return 1
+            fi
+            if [ "$open_confirm" != "y" ]; then
+                log_warn "Configuration cancelled by user. No changes made."
+                return 1
+            fi
             acl_block="any;"
             ;;
         3)
@@ -316,11 +1034,18 @@ setup_internet_resolve_bind9() {
     done
 
     mkdir -p "$BIND_CONF_DIR"
+    backup_file "$BIND_OPTIONS_FILE"
+
+    # Write to a temp file in the same directory, validate it, then rename
+    # atomically over the live config (no half-written configs on crash).
+    local bind_tmp=""
+    make_tmp_for "$BIND_OPTIONS_FILE" bind_tmp || {
+        log_error "Failed to create temporary file for ${BIND_OPTIONS_FILE}."
+        return 1
+    }
 
     if [ "$DISTRO_FAMILY" = "debian" ]; then
-        backup_file "$BIND_OPTIONS_FILE"
-
-        cat <<EOF > "$BIND_OPTIONS_FILE"
+        cat <<EOF > "$bind_tmp"
 // Generated by dns-setup.sh - Internet Resolve-Only Mode
 options {
     directory "/var/cache/bind";
@@ -343,15 +1068,15 @@ $(echo -e "$forwarders_text")    };
     listen-on { any; };
     listen-on-v6 { any; };
 
+    allow-transfer { none; };
+
     dnssec-validation auto;
     auth-nxdomain no;
 };
 EOF
     else
         # RHEL / Fedora / Arch / SUSE
-        backup_file "$BIND_OPTIONS_FILE"
-
-        cat <<EOF > "$BIND_OPTIONS_FILE"
+        cat <<EOF > "$bind_tmp"
 // Generated by dns-setup.sh - Internet Resolve-Only Mode
 options {
     directory "/var/named";
@@ -377,21 +1102,36 @@ $(echo -e "$forwarders_text")    };
     listen-on port 53 { any; };
     listen-on-v6 port 53 { any; };
 
+    allow-transfer { none; };
+
     dnssec-validation auto;
 };
 
 include "/etc/named.rfc1912.zones";
 EOF
+        # Keep our local-zones include (if present) so previously created
+        # LAN zones survive an internet-resolve reconfigure: the file
+        # NAMED_LOCAL_FILE itself still exists on disk — just include it
+        # in the new temp config before installing.
+        if [ -f "$NAMED_LOCAL_FILE" ]; then
+            grep -q "include.*\"${NAMED_LOCAL_FILE}\"" "$bind_tmp" 2>/dev/null || \
+                printf '\ninclude "%s";\n' "$NAMED_LOCAL_FILE" >> "$bind_tmp"
+        fi
     fi
 
-    # Check configuration syntax
+    # Validate the TEMP config before it goes live; on failure the live
+    # config is untouched and the temp is removed by the EXIT trap.
     log_info "Validating BIND9 configuration with named-checkconf..."
     if command -v named-checkconf &> /dev/null; then
-        if ! named-checkconf "$BIND_OPTIONS_FILE"; then
-            log_error "BIND9 configuration validation failed!"
+        if ! named-checkconf "$bind_tmp"; then
+            log_error "BIND9 configuration validation failed! Live config unchanged."
             return 1
         fi
         log_success "Configuration syntax verified successfully."
+    fi
+
+    if ! atomic_install "$bind_tmp" "$BIND_OPTIONS_FILE"; then
+        return 1
     fi
 
     # Enable and restart service
@@ -401,6 +1141,8 @@ EOF
 
     if systemctl is-active --quiet "$BIND_SERVICE"; then
         log_success "BIND9 is running in Internet Resolve-Only mode using ${DNS_PROVIDER_NAME} (${UPSTREAM_SERVERS[*]})."
+        offer_open_firewall_port53
+        txn_commit
     else
         log_error "BIND9 failed to start. Run 'journalctl -u ${BIND_SERVICE} -n 30' for details."
         return 1
@@ -408,6 +1150,7 @@ EOF
 }
 
 setup_internet_resolve_dnsmasq() {
+    txn_begin
     log_info "Configuring DNSMASQ in Internet Resolve-Only mode (Forwarder)..."
     echo -e "  ${DIM}Tip: Type 'c' or 'cancel' at any prompt to abort.${RESET}\n"
 
@@ -427,8 +1170,14 @@ setup_internet_resolve_dnsmasq() {
         server_lines+="server=${s}\n"
     done
 
-    # Create optimized dnsmasq configuration
-    cat <<EOF > "$DNSMASQ_CONF"
+    # Create optimized dnsmasq configuration in a temp file, validate it
+    # with dnsmasq --test against THAT file, then install atomically.
+    local dm_tmp=""
+    make_tmp_for "$DNSMASQ_CONF" dm_tmp || {
+        log_error "Failed to create temporary file for ${DNSMASQ_CONF}."
+        return 1
+    }
+    cat <<EOF > "$dm_tmp"
 # Generated by dns-setup.sh - Internet Resolve-Only Mode
 
 # Do not read /etc/resolv.conf, strictly resolve via upstream servers below
@@ -451,28 +1200,41 @@ bind-interfaces
 conf-dir=/etc/dnsmasq.d/,*.conf
 EOF
 
-    # Validate dnsmasq configuration syntax
+    # Validate dnsmasq configuration syntax (temp file; live config untouched
+    # until it passes).
     log_info "Validating DNSMASQ configuration..."
-    if dnsmasq --test &> /dev/null; then
+    if dnsmasq --conf-file="$dm_tmp" --test &> /dev/null; then
         log_success "DNSMASQ configuration is valid."
     else
-        log_error "DNSMASQ configuration test failed!"
+        log_error "DNSMASQ configuration test failed! Live config unchanged."
+        return 1
+    fi
+
+    if ! atomic_install "$dm_tmp" "$DNSMASQ_CONF"; then
         return 1
     fi
 
     # Handle systemd-resolved conflict on port 53 if active
     if systemctl is-active --quiet systemd-resolved; then
         log_warn "systemd-resolved is active and may occupy port 53."
-        read -p "  Disable systemd-resolved DNS stub listener to avoid port 53 conflicts? [Y/n/c]: " disable_stub
-        if is_cancel "$disable_stub"; then
+        local disable_stub=""
+        if ! prompt_yes_no "  Disable systemd-resolved DNS stub listener to avoid port 53 conflicts? [Y/n/c]: " disable_stub "yes"; then
             log_warn "Configuration cancelled by user."
             return 1
-        elif [[ ! "$disable_stub" =~ ^(n|N|no|No)$ ]]; then
+        fi
+        if [ "$disable_stub" = "y" ]; then
             mkdir -p /etc/systemd/resolved.conf.d
-            cat <<EOF > /etc/systemd/resolved.conf.d/disable-stub.conf
+            backup_file /etc/systemd/resolved.conf.d/disable-stub.conf
+            local stub_tmp=""
+            make_tmp_for /etc/systemd/resolved.conf.d/disable-stub.conf stub_tmp || {
+                log_error "Failed to create temporary stub config."
+                return 1
+            }
+            cat <<EOF > "$stub_tmp"
 [Resolve]
 DNSStubListener=no
 EOF
+            atomic_install "$stub_tmp" /etc/systemd/resolved.conf.d/disable-stub.conf
             systemctl restart systemd-resolved
             log_success "Disabled systemd-resolved stub listener."
         fi
@@ -484,6 +1246,8 @@ EOF
 
     if systemctl is-active --quiet "$DNSMASQ_SERVICE"; then
         log_success "DNSMASQ is running in Internet Resolve-Only mode using ${DNS_PROVIDER_NAME} (${UPSTREAM_SERVERS[*]})."
+        offer_open_firewall_port53
+        txn_commit
     else
         log_error "DNSMASQ failed to start. Run 'journalctl -u ${DNSMASQ_SERVICE} -n 30' for details."
         return 1
@@ -499,7 +1263,10 @@ configure_internet_resolve_mode() {
     echo "    2) Configure DNSMASQ as Internet Resolve-Only forwarder"
     echo "    0) Return to Main Menu / Cancel"
     echo ""
-    read -p "  Choose backend [1-2, default: 1, or 'c' to cancel]: " backend_choice
+    if ! prompt_choice "  Choose backend [1-2, default: 1, or 'c' to cancel]: " backend_choice; then
+        log_warn "Cancelled."
+        return 0
+    fi
 
     local res=0
     case "$backend_choice" in
@@ -537,24 +1304,24 @@ test_dns_resolution() {
     for domain in "${test_domains[@]}"; do
         if command -v dig &> /dev/null; then
             local res
-            res=$(dig @127.0.0.1 "$domain" +short +time=2 +tries=2 2>/dev/null | head -n 1)
+            res=$(dig @127.0.0.1 "$domain" +short +time=2 +tries=2 2>/dev/null | head -n 1) || true
             if [ -n "$res" ]; then
                 log_success "Resolved ${domain} -> ${res} (via 127.0.0.1)"
-                ((success_count++))
+                success_count=$((success_count+1))
             else
                 log_error "Failed to resolve ${domain} via 127.0.0.1"
             fi
         elif command -v nslookup &> /dev/null; then
             if nslookup "$domain" 127.0.0.1 &> /dev/null; then
                 log_success "Resolved ${domain} successfully via 127.0.0.1"
-                ((success_count++))
+                success_count=$((success_count+1))
             else
                 log_error "Failed to resolve ${domain} via 127.0.0.1"
             fi
         elif command -v host &> /dev/null; then
             if host "$domain" 127.0.0.1 &> /dev/null; then
                 log_success "Resolved ${domain} successfully via 127.0.0.1"
-                ((success_count++))
+                success_count=$((success_count+1))
             else
                 log_error "Failed to resolve ${domain} via 127.0.0.1"
             fi
@@ -571,25 +1338,28 @@ test_dns_resolution() {
     fi
 }
 
-show_service_status() {
-    print_separator
-    echo -e "${BOLD}  DNS Services Status:${RESET}"
-    print_separator
+# --- Merged status / config views ---------------------------------------------
+# One implementation, three depths (behaviour previously spread across
+# show_service_status / bind9_status / dnsmasq_status / show_current_config):
+#   basic    : service active state + port-53 listeners + firewall (old --status / menu 5)
+#   detailed : basic + systemd `status` output for one service (old menu 7/8)
+#   full     : basic + detailed config dump (old --config / menu 10, via show_current_config)
+# The legacy function names below are thin aliases kept for compatibility.
 
-    echo -n "  BIND9 (${BIND_SERVICE}): "
-    if systemctl is-active --quiet "$BIND_SERVICE" 2>/dev/null; then
+# _status_service_line SERVICE LABEL
+_status_service_line() {
+    local svc="$1" label="$2"
+    [ -n "$svc" ] || return 0
+    echo -n "  ${label} (${svc}): "
+    if systemctl is-active --quiet "$svc" 2>/dev/null; then
         echo -e "${GREEN}${BOLD}ACTIVE (RUNNING)${RESET}"
     else
         echo -e "${RED}INACTIVE${RESET}"
     fi
+}
 
-    echo -n "  DNSMASQ (${DNSMASQ_SERVICE}): "
-    if systemctl is-active --quiet "$DNSMASQ_SERVICE" 2>/dev/null; then
-        echo -e "${GREEN}${BOLD}ACTIVE (RUNNING)${RESET}"
-    else
-        echo -e "${RED}INACTIVE${RESET}"
-    fi
-
+# _status_port53_and_firewall
+_status_port53_and_firewall() {
     echo ""
     echo -e "${BOLD}  Active Port 53 Listeners:${RESET}"
     if command -v ss &> /dev/null; then
@@ -597,18 +1367,336 @@ show_service_status() {
     elif command -v netstat &> /dev/null; then
         netstat -tulnp | grep ':53 ' || echo "  (No process listening on port 53)"
     fi
+
+    echo ""
+    echo -n "  Firewall port 53: "
+    local fw_backend=""
+    fw_backend="$(detect_firewall_backend)"
+    if [ "$fw_backend" = "none" ]; then
+        echo "no firewall backend detected"
+    elif firewall_port53_open; then
+        echo "open (${fw_backend})"
+    else
+        echo -e "${RED}BLOCKED (${fw_backend})${RESET}"
+        warn_firewall_port53 || true
+    fi
+    return 0
 }
 
+# show_status_config [basic|detailed|full] [SERVICE]
+show_status_config() {
+    local mode="${1:-basic}" svc="${2:-}"
+    print_separator
+    case "$mode" in
+        basic)
+            echo -e "${BOLD}  DNS Services Status:${RESET}"
+            print_separator
+            _status_service_line "${BIND_SERVICE:-}" "BIND9"
+            _status_service_line "${DNSMASQ_SERVICE:-}" "DNSMASQ"
+            _status_port53_and_firewall
+            ;;
+        detailed)
+            [ -n "$svc" ] || svc="${BIND_SERVICE:-named}"
+            echo -n "  ${svc}: "
+            echo ""
+            systemctl status "${svc}.service" 2>/dev/null || systemctl status "${svc}" 2>/dev/null || true
+            ;;
+        full)
+            echo -e "${BOLD}  DNS Services Status & Configuration:${RESET}"
+            print_separator
+            _status_service_line "${BIND_SERVICE:-}" "BIND9"
+            _status_service_line "${DNSMASQ_SERVICE:-}" "DNSMASQ"
+            _status_port53_and_firewall
+            echo ""
+            # show_current_config prints its own header/separators; slice off
+            # its leading separator+title+separator is fragile, so simply
+            # call it — the duplicated header is harmless and keeps output
+            # identical to the old menu-10 view.
+            show_current_config
+            ;;
+        *)
+            log_error "show_status_config: unknown mode '${mode}' (basic|detailed|full)"
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+# Legacy aliases (unchanged behaviour, now delegating to the merged view).
+show_service_status() { show_status_config basic; }
 bind9_status() {
     print_separator
-    echo -n "  BIND9 (${BIND_SERVICE}): "
-    systemctl status "${BIND_SERVICE}.service" 2>/dev/null || systemctl status named.service
+    show_status_config detailed "${BIND_SERVICE:-named}"
 }
-
 dnsmasq_status() {
     print_separator
-    echo -n "  DNSMASQ (${DNSMASQ_SERVICE}): "
-    systemctl status "${DNSMASQ_SERVICE}.service"
+    show_status_config detailed "${DNSMASQ_SERVICE:-dnsmasq}"
+}
+
+# Read-only summary of configuration already made on this host.
+# Does not create, modify, install, or restart anything.
+show_current_config() {
+    print_separator
+    echo -e "${BOLD}  Current DNS Configuration (already made)${RESET}"
+    print_separator
+
+    echo -e "${BOLD}  Environment / detection:${RESET}"
+    echo "    Distro        : ${DISTRO_NAME:-unknown}"
+    echo "    Distro family : ${DISTRO_FAMILY:-unknown}"
+    echo "    Package mgr   : ${PKG_MANAGER:-unknown}"
+    echo "    Hostname      : $(hostname 2>/dev/null || echo unknown)"
+    echo "    BIND service  : ${BIND_SERVICE:-unknown}"
+    echo "    BIND options  : ${BIND_OPTIONS_FILE:-unknown}"
+    echo "    Local zones   : ${NAMED_LOCAL_FILE:-unknown}"
+    echo "    Zone DB dir   : ${ZONES_DB_DIR:-unknown}"
+    echo "    DNSMASQ conf  : ${DNSMASQ_CONF}"
+    echo "    DNSMASQ dir   : ${DNSMASQ_DIR}"
+    echo -n "    Firewall      : "
+    local fw_backend_cfg
+    fw_backend_cfg="$(detect_firewall_backend)"
+    if [ "$fw_backend_cfg" = "none" ]; then
+        echo "none detected"
+    elif firewall_port53_open; then
+        echo "${fw_backend_cfg} (port 53 open)"
+    else
+        echo "${fw_backend_cfg} (port 53 BLOCKED)"
+    fi
+
+    echo ""
+    echo -e "${BOLD}  Installed binaries:${RESET}"
+    if command -v named &> /dev/null; then
+        echo "    named         : $(command -v named)"
+        [ -n "${BIND_SERVICE:-}" ] && command -v named-checkconf &> /dev/null && echo "    named-checkconf: $(command -v named-checkconf)"
+    else
+        echo "    named         : not installed"
+    fi
+    if command -v dnsmasq &> /dev/null; then
+        echo "    dnsmasq       : $(command -v dnsmasq)"
+    else
+        echo "    dnsmasq       : not installed"
+    fi
+
+    echo ""
+    echo -e "${BOLD}  Service state:${RESET}"
+    for svc in "${BIND_SERVICE:-}" "${DNSMASQ_SERVICE}"; do
+        [ -z "$svc" ] && continue
+        if systemctl list-unit-files "${svc}.service" &>/dev/null; then
+            local state="inactive"
+            systemctl is-active --quiet "$svc" 2>/dev/null && state="active"
+            local enabled="disabled"
+            systemctl is-enabled "$svc" &>/dev/null && enabled="enabled"
+            echo "    ${svc}: ${state}, ${enabled}"
+        else
+            echo "    ${svc}: not installed (no unit file)"
+        fi
+    done
+
+    # --- BIND9 ---
+    echo ""
+    echo -e "${BOLD}  BIND9 configuration (${BIND_OPTIONS_FILE:-n/a}):${RESET}"
+    if [ -n "${BIND_OPTIONS_FILE:-}" ] && [ -f "$BIND_OPTIONS_FILE" ]; then
+        if grep -q "Generated by dns-setup.sh" "$BIND_OPTIONS_FILE" 2>/dev/null; then
+            echo "    Generated by dns-setup.sh"
+        fi
+        local fwd_mode=""
+        grep -qE 'forward[[:space:]]+only' "$BIND_OPTIONS_FILE" 2>/dev/null && fwd_mode="forward only"
+        grep -qE 'forward[[:space:]]+first' "$BIND_OPTIONS_FILE" 2>/dev/null && fwd_mode="forward first"
+        [ -n "$fwd_mode" ] && echo "    Forward mode  : ${fwd_mode}"
+        if grep -qE '^[[:space:]]*recursion[[:space:]]+yes' "$BIND_OPTIONS_FILE" 2>/dev/null; then
+            echo "    Recursion     : yes"
+        elif grep -qE '^[[:space:]]*recursion[[:space:]]+no' "$BIND_OPTIONS_FILE" 2>/dev/null; then
+            echo "    Recursion     : no"
+        fi
+        local upstreams
+        upstreams=$(awk '
+            /forwarders[[:space:]]*\{/ {in_fwd=1; next}
+            in_fwd && /^\s*\};/ {in_fwd=0}
+            in_fwd {gsub(/[;[:space:]]/, "", $0); if ($0 != "") print $0}
+        ' "$BIND_OPTIONS_FILE" 2>/dev/null | tr '\n' ' ')
+        [ -n "$upstreams" ] && echo "    Upstream DNS  : ${upstreams}"
+        # allow-query / allow-recursion (first block, single-line summary)
+        for stmt in allow-query allow-recursion; do
+            local acl_val
+            acl_val=$(awk -v s="$stmt" '
+                BEGIN {in_acl=0; buf=""}
+                !in_acl && $0 ~ s"[[:space:]]*\\{" {
+                    # opener may be multi-line block or single-line "stmt { ... };"
+                    line=$0
+                    sub(/^.*\{/, "", line)
+                    if (line ~ /\};/) { sub(/\};.*$/, "", line); print line; exit }
+                    buf=line " "; in_acl=1; next
+                }
+                in_acl && /\};/ { sub(/\};.*$/, ""); buf = buf $0; print buf; exit }
+                in_acl {buf = buf $0 " "}
+            ' "$BIND_OPTIONS_FILE" 2>/dev/null | tr -s ' \t' ' ' | sed 's/^ *//;s/ *$//')
+            [ -n "$acl_val" ] && echo "    ${stmt}: ${acl_val}"
+        done
+        echo "    Includes in master/options file:"
+        grep -E '^[[:space:]]*include[[:space:]]+"' "$BIND_OPTIONS_FILE" 2>/dev/null \
+            | sed 's/^/      /' || echo "      (none)"
+    else
+        echo "    (no BIND options file found)"
+    fi
+
+    # --- DNSMASQ ---
+    echo ""
+    echo -e "${BOLD}  DNSMASQ configuration (${DNSMASQ_CONF}):${RESET}"
+    if [ -f "$DNSMASQ_CONF" ]; then
+        if grep -q "Generated by dns-setup.sh" "$DNSMASQ_CONF" 2>/dev/null; then
+            echo "    Generated by dns-setup.sh"
+        fi
+        grep -qE '^no-resolv' "$DNSMASQ_CONF" 2>/dev/null && echo "    no-resolv     : yes (ignores /etc/resolv.conf)" || true
+        local dm_servers
+        dm_servers=$(grep -E '^server=' "$DNSMASQ_CONF" 2>/dev/null | cut -d= -f2- | tr '\n' ' ')
+        [ -n "$dm_servers" ] && echo "    Upstream DNS  : ${dm_servers}"
+        grep -E '^(cache-size|neg-ttl|listen-address|conf-dir)=' "$DNSMASQ_CONF" 2>/dev/null \
+            | sed 's/^/    /' || true
+        grep -qE '^domain-needed' "$DNSMASQ_CONF" 2>/dev/null && echo "    domain-needed : yes" || true
+        grep -qE '^bogus-priv' "$DNSMASQ_CONF" 2>/dev/null && echo "    bogus-priv    : yes" || true
+        if [ -d "$DNSMASQ_DIR" ] && ls "$DNSMASQ_DIR"/*.conf &>/dev/null 2>&1; then
+            echo "    Extra configs in ${DNSMASQ_DIR}:"
+            ls -1 "$DNSMASQ_DIR"/*.conf 2>/dev/null | sed 's/^/      /'
+        fi
+    else
+        echo "    (no dnsmasq.conf found)"
+    fi
+
+    # --- Local LAN zones (BIND9) ---
+    echo ""
+    echo -e "${BOLD}  Local LAN zones (BIND9) (${NAMED_LOCAL_FILE:-n/a}):${RESET}"
+    # On RHEL the master file is /etc/named.conf; only report include status there.
+    local master_conf="${BIND_CONFIG_FILE:-/etc/named.conf}"
+    if [ "$DISTRO_FAMILY" = "redhat" ] && [ -n "${NAMED_LOCAL_FILE:-}" ]; then
+        if [ -f "$master_conf" ] && grep -q "include.*\"${NAMED_LOCAL_FILE}\"" "$master_conf" 2>/dev/null; then
+            echo "    Included from ${master_conf}: yes"
+        else
+            echo "    Included from ${master_conf}: no (zones in this file will not load)"
+        fi
+    fi
+    if [ -n "${NAMED_LOCAL_FILE:-}" ] && [ -f "$NAMED_LOCAL_FILE" ]; then
+        if grep -qE '^[[:space:]]*zone[[:space:]]+"' "$NAMED_LOCAL_FILE" 2>/dev/null; then
+            echo "    Registered zones:"
+            grep -E '^[[:space:]]*zone[[:space:]]+"' "$NAMED_LOCAL_FILE" 2>/dev/null \
+                | sed -E 's/^[[:space:]]*zone[[:space:]]+"([^"]+)".*/    - \1/' | sort -u
+            echo "    Zone files:"
+            grep -E '^[[:space:]]*file[[:space:]]+"' "$NAMED_LOCAL_FILE" 2>/dev/null \
+                | sed -E 's/^[[:space:]]*file[[:space:]]+"([^"]+)".*/\1/' | sort -u \
+                | while IFS= read -r zf; do
+                    # trim leading/trailing whitespace from the extracted path
+                    zf="$(printf '%s' "$zf" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+                    [ -z "$zf" ] && continue
+                    if [ -f "$zf" ]; then
+                        echo "      [exists] ${zf}"
+                    else
+                        echo "      [MISSING] ${zf}"
+                    fi
+                  done
+        else
+            echo "    (no zones registered yet)"
+        fi
+        if [ -n "${ZONES_DB_DIR:-}" ] && [ -d "$ZONES_DB_DIR" ]; then
+            local db_count
+            db_count=$(ls -1 "${ZONES_DB_DIR}"/db.* 2>/dev/null | wc -l)
+            echo "    Zone DB files in ${ZONES_DB_DIR}: ${db_count}"
+        fi
+    else
+        echo "    (local zones file not found — none created yet)"
+    fi
+
+    # --- Backups taken by this tool ---
+    echo ""
+    echo -e "${BOLD}  Backups made by dns-setup.sh:${RESET}"
+    if [ -s "$MANIFEST" ]; then
+        local bcount=0 etxn="" eorig="" eback=""
+        while IFS='|' read -r etxn eorig eback; do
+            [ -n "$eorig" ] || continue
+            if [ -f "$eback" ]; then
+                bcount=$((bcount+1))
+                if [ -n "$etxn" ]; then
+                    echo "    ${bcount}) [${etxn}] ${eorig} -> ${eback}"
+                else
+                    echo "    ${bcount}) ${eorig} -> ${eback}"
+                fi
+            fi
+        done <<< "$(read_manifest_entries)"
+        [ "$bcount" -eq 0 ] && echo "    (manifest exists but no backup files remain)"
+    else
+        echo "    (none — no manifest at ${MANIFEST})"
+    fi
+    echo "    Backup dir: ${BACKUP_DIR}"
+
+    print_separator
+}
+
+# List backup transactions newest-first. Echoes one line per transaction:
+#   <index>|<txn_id>|<filecount>
+# Legacy single-file entries (no txn id) appear as their own transactions.
+# "Newest" = last transaction to appear in the manifest (append order).
+list_backup_transactions() {
+    local entries=""
+    entries="$(read_manifest_entries)"
+    [ -n "$entries" ] || return 0
+    # Collect unique txn ids in order of first appearance, counting files.
+    local order="" etxn="" eorig="" eback=""
+    declare -A _txn_counts=()
+    while IFS='|' read -r etxn eorig eback; do
+        local _t="$etxn"
+        [ -z "$_t" ] && _t="legacy-${eorig}-${eback}"
+        if [ -z "${_txn_counts[$_t]+set}" ]; then
+            order="${order} ${_t}"
+            _txn_counts["$_t"]=1
+        else
+            _txn_counts["$_t"]=$(( ${_txn_counts["$_t"]} + 1 ))
+        fi
+    done <<< "$entries"
+    # Emit reversed (newest transaction first) with display indexes 1..N.
+    local -a _list=()
+    read -ra _list <<< "$order"
+    local _i=0 _disp=0 _t=""
+    for ((_i=${#_list[@]}-1; _i>=0; _i--)); do
+        _t="${_list[$_i]}"
+        _disp=$((_disp+1))
+        printf '%s|%s|%s\n' "$_disp" "$_t" "${_txn_counts[$_t]}"
+    done
+    return 0
+}
+
+# restore_transaction TXN_ID
+#   Restores every file belonging to TXN_ID (or the single legacy entry
+#   matching TXN_ID) atomically: each file goes via temp+rename. Returns
+#   non-zero if any file fails (already-restored files stay restored;
+#   the caller reports the partial state).
+restore_transaction() {
+    local want_txn="$1"
+    local entries=""
+    entries="$(read_manifest_entries)"
+    local etxn="" eorig="" eback="" restored=0 failed=0
+    while IFS='|' read -r etxn eorig eback; do
+        local this_txn="$etxn"
+        [ -z "$this_txn" ] && this_txn="legacy-${eorig}-${eback}"
+        [ "$this_txn" = "$want_txn" ] || continue
+        # Atomic per-file restore: copy backup to a same-dir temp, rename.
+        local rtmp=""
+        if ! make_tmp_for "$eorig" rtmp; then
+            log_error "Failed to restore ${eorig} (temp creation failed)."
+            failed=1
+            continue
+        fi
+        if ! cp "$eback" "$rtmp" 2>/dev/null; then
+            log_error "Failed to restore ${eorig} from ${eback}."
+            failed=1
+            continue
+        fi
+        if ! atomic_install "$rtmp" "$eorig"; then
+            failed=1
+            continue
+        fi
+        fixup_zone_file "$eorig" 2>/dev/null || true
+        log_success "Restored ${eorig} from ${eback}"
+        restored=$((restored+1))
+    done <<< "$entries"
+    [ "$failed" -eq 0 ] && [ "$restored" -gt 0 ] && return 0
+    return 1
 }
 
 rollback_config() {
@@ -621,48 +1709,63 @@ rollback_config() {
         return 0
     fi
 
-    echo "  Available backups:"
-    local count=0
-    while IFS='|' read -r orig_file backup_path; do
-        if [ -f "$backup_path" ]; then
-            ((count++))
-            echo "    ${count}) $(basename "$backup_path") -> ${orig_file}"
-        fi
-    done < "$MANIFEST"
-
-    if [ "$count" -eq 0 ]; then
+    local txn_list=""
+    txn_list="$(list_backup_transactions)"
+    if [ -z "$txn_list" ]; then
         log_warn "No valid backup files found."
         return 0
     fi
 
+    echo "  Available backup sets (newest first):"
+    local idx="" txn="" cnt=""
+    while IFS='|' read -r idx txn cnt; do
+        if [ "${txn#legacy-}" != "$txn" ]; then
+            echo "    ${idx}) legacy backup (${cnt} file)"
+        else
+            echo "    ${idx}) transaction ${txn} (${cnt} file(s))"
+        fi
+    done <<< "$txn_list"
+
     echo "    0) Cancel"
     echo ""
-    read -p "  Enter backup number to restore (or 'c' to cancel): " restore_idx
-    if is_cancel "$restore_idx" || [ "$restore_idx" = "0" ]; then
+    local restore_idx=""
+    if ! prompt_value "  Enter backup set number to restore (or 'c' to cancel): " restore_idx; then
+        log_warn "Rollback cancelled."
+        return 0
+    fi
+    if [ "$restore_idx" = "0" ]; then
         log_warn "Rollback cancelled."
         return 0
     fi
 
-    local current=0
-    local restored=0
-    while IFS='|' read -r orig_file backup_path; do
-        if [ -f "$backup_path" ]; then
-            ((current++))
-            if [ "$current" -eq "$restore_idx" ]; then
-                cp "$backup_path" "$orig_file"
-                log_success "Restored ${orig_file} from ${backup_path}"
-                restored=1
-                break
-            fi
+    local chosen_txn=""
+    while IFS='|' read -r idx txn cnt; do
+        if [ "$idx" = "$restore_idx" ]; then
+            chosen_txn="$txn"
+            break
         fi
-    done < "$MANIFEST"
+    done <<< "$txn_list"
+
+    if [ -z "$chosen_txn" ]; then
+        log_error "Invalid selection."
+        return 1
+    fi
+
+    local restored=0
+    if restore_transaction "$chosen_txn"; then
+        restored=1
+    else
+        log_error "Rollback of transaction ${chosen_txn} incomplete (see above)."
+        return 1
+    fi
 
     if [ "$restored" -eq 1 ]; then
-        read -p "  Restart DNS service now? [Y/n/c]: " restart_svc
-        if is_cancel "$restart_svc"; then
+        local restart_svc=""
+        if ! prompt_yes_no "  Restart DNS service now? [Y/n/c]: " restart_svc "yes"; then
             log_warn "Service restart cancelled."
             return 0
-        elif [[ ! "$restart_svc" =~ ^(n|N|no|No)$ ]]; then
+        fi
+        if [ "$restart_svc" = "y" ]; then
             # BUG FIX: only restart services that are actually installed/active
             # to avoid spurious errors when only one backend was configured.
             if systemctl list-unit-files "${BIND_SERVICE}.service" &>/dev/null && \
@@ -682,6 +1785,7 @@ rollback_config() {
 # ----------------------------- Local LAN Zone Setup (BIND9) -------------------
 
 setup_local_zone_bind9() {
+    txn_begin
     log_info "Configuring Local LAN DNS Zone (BIND9)..."
     echo -e "  ${DIM}Tip: Type 'c' or 'cancel' at any prompt to abort.${RESET}\n"
 
@@ -690,64 +1794,50 @@ setup_local_zone_bind9() {
         install_bind9 || return 1
     fi
 
-    if [ ! -f "$NAMED_LOCAL_FILE" ]; then
-        log_error "named.conf.local not found at ${NAMED_LOCAL_FILE}. Is BIND9 installed correctly?"
-        return 1
-    fi
+    # Debian ships /etc/bind/named.conf.local; RHEL/Rocky/Fedora do not.
+    # Create it (and the include in /etc/named.conf on RHEL-family) instead
+    # of bailing out on those distros.
+    ensure_named_local_file || return 1
 
     # --- Ask zone name ---
     echo ""
-    read -p "  Enter the zone/domain name (e.g. lks.local, internal.lan, or 'c' to cancel): " zone_name
-    if is_cancel "$zone_name"; then
+    if ! prompt_validated "  Enter the zone/domain name (e.g. lks.local, internal.lan, or 'c' to cancel): " zone_name \
+            is_valid_zone_name "Invalid zone name format." \
+            "" "  Enter the zone/domain name (or 'c' to cancel): "; then
         log_warn "Zone setup cancelled."
         return 1
     fi
-    while ! is_valid_zone_name "$zone_name"; do
-        log_error "Invalid zone name format."
-        read -p "  Enter the zone/domain name (or 'c' to cancel): " zone_name
-        if is_cancel "$zone_name"; then
-            log_warn "Zone setup cancelled."
-            return 1
-        fi
-    done
 
     # --- Check if zone already registered ---
     if grep -q "zone \"${zone_name}\"" "$NAMED_LOCAL_FILE" 2>/dev/null; then
         log_warn "Zone '${zone_name}' already exists in ${NAMED_LOCAL_FILE}."
-        read -p "  Overwrite its zone file entries? [y/N/c]: " overwrite
-        if is_cancel "$overwrite"; then
+        local overwrite=""
+        if ! prompt_yes_no "  Overwrite its zone file entries? [y/N/c]: " overwrite "no"; then
             log_warn "Zone setup cancelled."
             return 1
-        elif [[ ! "$overwrite" =~ ^(y|Y|yes|Yes)$ ]]; then
+        fi
+        if [ "$overwrite" != "y" ]; then
             log_info "Aborted. No changes made."
             return 0
         fi
     fi
 
     # --- Ask primary server hostname & IP ---
-    read -p "  Enter this server's hostname [default: ns1, or 'c' to cancel]: " host_name
-    if is_cancel "$host_name"; then
+    if ! prompt_validated "  Enter this server's hostname [default: ns1, or 'c' to cancel]: " host_name \
+            is_valid_hostname_label "Invalid hostname label (letters/digits/hyphens only, no dots or spaces)." \
+            "ns1"; then
         log_warn "Zone setup cancelled."
         return 1
     fi
-    [ -z "$host_name" ] && host_name="ns1"
 
-    read -p "  Enter this server's LAN IP (e.g. 192.168.10.1, or 'c' to cancel): " server_ip
-    if is_cancel "$server_ip"; then
+    if ! prompt_validated "  Enter this server's LAN IP (e.g. 192.168.10.1, or 'c' to cancel): " server_ip \
+            is_valid_ipv4 "Invalid IPv4 address." \
+            "" "  Enter this server's LAN IP (or 'c' to cancel): "; then
         log_warn "Zone setup cancelled."
         return 1
     fi
-    while ! is_valid_ipv4 "$server_ip"; do
-        log_error "Invalid IPv4 address."
-        read -p "  Enter this server's LAN IP (or 'c' to cancel): " server_ip
-        if is_cancel "$server_ip"; then
-            log_warn "Zone setup cancelled."
-            return 1
-        fi
-    done
 
-    read -p "  Enter admin email for SOA [default: admin@${zone_name}, or 'c' to cancel]: " admin_email
-    if is_cancel "$admin_email"; then
+    if ! prompt_value "  Enter admin email for SOA [default: admin@${zone_name}, or 'c' to cancel]: " admin_email; then
         log_warn "Zone setup cancelled."
         return 1
     fi
@@ -755,18 +1845,32 @@ setup_local_zone_bind9() {
     # SOA format wants first dot instead of @
     admin_email_soa="${admin_email/@/.}"
 
+    # Strip a trailing dot typed by the admin so file names stay canonical.
+    zone_name="${zone_name%.}"
     local zone_file="${ZONES_DB_DIR}/db.${zone_name}"
+    # Serial: YYYYMMDDHHMMSS — unique per run so secondaries/clients always
+    # see a new version (the old fixed "...01" suffix never changed).
     local serial
-    serial="$(date +%Y%m%d)01"
+    serial="$(date +%Y%m%d%H%M%S)"
 
     mkdir -p "$ZONES_DB_DIR"
 
-    # --- Register zone in named.conf.local ---
+    # --- Register zone in named.conf.local (atomically) ---
     backup_file "$NAMED_LOCAL_FILE"
+    local local_tmp=""
+    make_tmp_for "$NAMED_LOCAL_FILE" local_tmp || {
+        log_error "Failed to create temporary file for ${NAMED_LOCAL_FILE}."
+        return 1
+    }
+    cp "$NAMED_LOCAL_FILE" "$local_tmp" || {
+        log_error "Failed to copy ${NAMED_LOCAL_FILE}."
+        return 1
+    }
 
     # Remove any pre-existing block for this zone before re-adding
+    # (operates on the temp copy; live file untouched until install).
     if command -v python3 &> /dev/null; then
-        python3 - "$NAMED_LOCAL_FILE" "$zone_name" <<'PYEOF'
+        python3 - "$local_tmp" "$zone_name" <<'PYEOF'
 import re, sys
 path, zone = sys.argv[1], sys.argv[2]
 with open(path) as f:
@@ -778,7 +1882,7 @@ with open(path, 'w') as f:
 PYEOF
     fi
 
-    cat <<EOF >> "$NAMED_LOCAL_FILE"
+    cat <<EOF >> "$local_tmp"
 
 // LAN zone: ${zone_name} - added by dns-setup.sh
 zone "${zone_name}" {
@@ -788,21 +1892,19 @@ zone "${zone_name}" {
 };
 EOF
 
-    log_success "Registered zone '${zone_name}' in ${NAMED_LOCAL_FILE}."
-
     # --- Optionally set up reverse zone ---
-    read -p "  Also set up a reverse (PTR) zone for this subnet? [y/N/c]: " want_reverse
-    if is_cancel "$want_reverse"; then
+    local want_reverse=""
+    if ! prompt_yes_no "  Also set up a reverse (PTR) zone for this subnet? [y/N/c]: " want_reverse "no"; then
         log_warn "Reverse zone skipped/cancelled."
         want_reverse="n"
     fi
-    local reverse_zone="" reverse_file="" octets subnet_prefix
-    if [[ "$want_reverse" =~ ^(y|Y|yes|Yes)$ ]]; then
+    local reverse_zone="" reverse_file=""
+    if [ "$want_reverse" = "y" ]; then
         IFS='.' read -r o1 o2 o3 o4 <<< "$server_ip"
         reverse_zone="${o3}.${o2}.${o1}.in-addr.arpa"
         reverse_file="${ZONES_DB_DIR}/db.${o1}.${o2}.${o3}"
 
-        cat <<EOF >> "$NAMED_LOCAL_FILE"
+        cat <<EOF >> "$local_tmp"
 
 // Reverse zone for ${o1}.${o2}.${o3}.0/24 - added by dns-setup.sh
 zone "${reverse_zone}" {
@@ -811,11 +1913,26 @@ zone "${reverse_zone}" {
     allow-update { none; };
 };
 EOF
-        log_success "Registered reverse zone '${reverse_zone}'."
     fi
 
-    # --- Build forward zone db file ---
-    cat <<EOF > "$zone_file"
+    if ! atomic_install "$local_tmp" "$NAMED_LOCAL_FILE"; then
+        return 1
+    fi
+    log_success "Registered zone '${zone_name}' in ${NAMED_LOCAL_FILE}."
+    [ -n "$reverse_zone" ] && log_success "Registered reverse zone '${reverse_zone}'."
+
+    # --- Build forward zone db file (atomically) ---
+    # Back up any existing zone DB first so rollback can restore it too
+    # (previously only named.conf.local was manifested). The new content
+    # is built in a temp file (A-record loop appends there), validated,
+    # and only then installed over the live zone file.
+    backup_file "$zone_file"
+    local zone_tmp=""
+    make_tmp_for "$zone_file" zone_tmp || {
+        log_error "Failed to create temporary zone file."
+        return 1
+    }
+    cat <<EOF > "$zone_tmp"
 \$TTL    604800
 @       IN      SOA     ${host_name}.${zone_name}. ${admin_email_soa}. (
                          ${serial}     ; Serial
@@ -828,40 +1945,77 @@ EOF
 ${host_name}    IN      A       ${server_ip}
 EOF
 
-    log_success "Created zone file ${zone_file}."
+    local ptr_tmp=""
+    if [ -n "$reverse_file" ]; then
+        make_tmp_for "$reverse_file" ptr_tmp || {
+            log_error "Failed to create temporary PTR file."
+            return 1
+        }
+        : > "$ptr_tmp"
+    fi
 
     # --- Loop: add A records for other local hosts ---
     echo ""
     echo -e "${BOLD}  Add additional host A records for this zone (e.g. web-01, mail-srv)${RESET}"
     echo "  Press Enter with empty hostname or 'c' to finish."
+    local rec_host="" rec_ip=""
     while true; do
-        read -p "  Hostname (e.g. web-01) [Enter to finish, or 'c' to stop]: " rec_host
-        if [ -z "$rec_host" ] || is_cancel "$rec_host"; then break; fi
-        read -p "  IP address for ${rec_host}.${zone_name} (or 'c' to cancel this record): " rec_ip
-        if is_cancel "$rec_ip"; then
-            log_warn "Record cancelled."
-            continue
+        if ! prompt_value "  Hostname (e.g. web-01) [Enter to finish, or 'c' to stop]: " rec_host; then
+            break
         fi
-        while ! is_valid_ipv4 "$rec_ip"; do
-            log_error "Invalid IPv4 address."
-            read -p "  IP address for ${rec_host}.${zone_name} (or 'c' to cancel this record): " rec_ip
-            if is_cancel "$rec_ip"; then break; fi
+        if [ -z "$rec_host" ]; then break; fi
+        local rec_host_bad=0
+        while ! is_valid_hostname_label "$rec_host"; do
+            log_error "Invalid hostname label (letters/digits/hyphens only, no dots or spaces)."
+            if ! prompt_value "  Hostname (e.g. web-01) [Enter to finish, or 'c' to stop]: " rec_host; then
+                rec_host_bad=1
+                break
+            fi
+            if [ -z "$rec_host" ]; then rec_host_bad=1; break; fi
         done
-        if is_cancel "$rec_ip"; then
+        [ "$rec_host_bad" -eq 1 ] && break
+
+        if ! prompt_validated "  IP address for ${rec_host}.${zone_name} (or 'c' to cancel this record): " rec_ip \
+                is_valid_ipv4 "Invalid IPv4 address." \
+                "" "  IP address for ${rec_host}.${zone_name} (or 'c' to cancel this record): "; then
             log_warn "Record cancelled."
             continue
         fi
-        echo "${rec_host}    IN      A       ${rec_ip}" >> "$zone_file"
+        echo "${rec_host}    IN      A       ${rec_ip}" >> "$zone_tmp"
         log_success "Added A record: ${rec_host}.${zone_name} -> ${rec_ip}"
 
-        if [ -n "$reverse_file" ]; then
+        if [ -n "$reverse_file" ] && [ -n "$ptr_tmp" ]; then
             IFS='.' read -r _ _ _ last_octet <<< "$rec_ip"
-            echo "${last_octet}    IN      PTR     ${rec_host}.${zone_name}." >> "${reverse_file}.tmp_ptr"
+            echo "${last_octet}    IN      PTR     ${rec_host}.${zone_name}." >> "$ptr_tmp"
         fi
     done
 
-    # --- Build reverse zone db file (if requested) ---
+    # Validate the temp zone file before it goes live.
+    if command -v named-checkzone &> /dev/null; then
+        local zone_check_out=""
+        if zone_check_out="$(named-checkzone "$zone_name" "$zone_tmp" 2>&1)"; then
+            log_success "Zone file syntax OK."
+        else
+            log_error "Zone file syntax check failed; live zone file unchanged:"
+            echo "$zone_check_out" | sed 's/^/    /'
+            return 1
+        fi
+    fi
+
+    if ! atomic_install "$zone_tmp" "$zone_file"; then
+        return 1
+    fi
+    fixup_zone_file "$zone_file"
+    log_success "Created zone file ${zone_file}."
+
+    # --- Build reverse zone db file (if requested, atomically) ---
     if [ -n "$reverse_file" ]; then
+        backup_file "$reverse_file"
+        local rev_tmp=""
+        make_tmp_for "$reverse_file" rev_tmp || {
+            log_error "Failed to create temporary reverse zone file."
+            return 1
+        }
         local rev_serial="$serial"
         {
             echo "\$TTL    604800"
@@ -875,8 +2029,24 @@ EOF
             echo "@       IN      NS      ${host_name}.${zone_name}."
             IFS='.' read -r _ _ _ last_octet <<< "$server_ip"
             echo "${last_octet}    IN      PTR     ${host_name}.${zone_name}."
-            [ -f "${reverse_file}.tmp_ptr" ] && cat "${reverse_file}.tmp_ptr" && rm -f "${reverse_file}.tmp_ptr"
-        } > "$reverse_file"
+            [ -n "$ptr_tmp" ] && [ -s "$ptr_tmp" ] && cat "$ptr_tmp"
+        } > "$rev_tmp"
+
+        if command -v named-checkzone &> /dev/null; then
+            local rev_check_out=""
+            if rev_check_out="$(named-checkzone "$reverse_zone" "$rev_tmp" 2>&1)"; then
+                log_success "Reverse zone file syntax OK."
+            else
+                log_error "Reverse zone syntax check failed; live reverse file unchanged:"
+                echo "$rev_check_out" | sed 's/^/    /'
+                return 1
+            fi
+        fi
+
+        if ! atomic_install "$rev_tmp" "$reverse_file"; then
+            return 1
+        fi
+        fixup_zone_file "$reverse_file"
         log_success "Created reverse zone file ${reverse_file}."
     fi
 
@@ -890,17 +2060,13 @@ EOF
         log_success "Configuration syntax verified successfully."
     fi
 
-    if command -v named-checkzone &> /dev/null; then
-        named-checkzone "$zone_name" "$zone_file" &> /dev/null && \
-            log_success "Zone file syntax OK." || \
-            log_warn "named-checkzone reported issues with ${zone_file}."
-    fi
-
     log_info "Reloading ${BIND_SERVICE}..."
     systemctl reload "$BIND_SERVICE" 2>/dev/null || systemctl restart "$BIND_SERVICE"
 
     if systemctl is-active --quiet "$BIND_SERVICE"; then
-        log_success "Local zone '${zone_name}' is now active on ${DNS_PROVIDER_NAME:-BIND9}."
+        log_success "Local zone '${zone_name}' is now active on BIND9 (${BIND_SERVICE})."
+        offer_open_firewall_port53
+        txn_commit
     else
         log_error "BIND9 failed to reload/restart. Run 'journalctl -u ${BIND_SERVICE} -n 30' for details."
         return 1
@@ -909,43 +2075,123 @@ EOF
 
 # ----------------------------- Main Entry Point -------------------------------
 
-main() {
-    detect_environment
+print_usage() {
+    echo "Usage: $0 [OPTION] [--log[=PATH]]"
+    echo ""
+    echo "Options:"
+    echo "  --internet-resolve   Configure Internet Resolve-Only forwarder"
+    echo "  --local-zone         Configure Local LAN DNS Zone (BIND9)"
+    echo "  --status             View DNS services status & port 53 listeners"
+    echo "  --config             Show current configuration already made"
+    echo "  --test               Test local DNS resolution"
+    echo "  --rollback           Restore previous DNS configuration"
+    echo "  --log[=PATH]         Also log to file (default: /var/log/dns-setup.log)"
+    echo "  --version            Show version and exit"
+    echo "  -h, --help           Display this help message"
+    echo ""
+    echo "With no OPTION, an interactive menu is shown."
+    echo "Environment: DNS_SETUP_LOG=PATH enables logging without --log."
+}
 
-    # Parse command line flags if provided
-    if [ "$1" = "--internet-resolve" ]; then
+print_version() {
+    echo "dns-setup.sh ${SCRIPT_VERSION}"
+}
+
+main() {
+    local arg="${1:-}"
+    local log_arg=""
+
+    # --- Extract bare --log / --log=PATH wherever it appears (any position).
+    # It is an add-on modifier, not a mode: the mode flag (if any) still
+    # decides what runs, exactly as before.
+    local _args=() _a=""
+    for _a in "$@"; do
+        case "$_a" in
+            --log)
+                log_arg="/var/log/dns-setup.log" ;;
+            --log=*)
+                log_arg="${_a#--log=}" ;;
+            *)
+                _args+=("$_a") ;;
+        esac
+    done
+    if [ "${#_args[@]}" -gt 0 ]; then
+        set -- "${_args[@]}"
+        arg="${1:-}"
+    else
+        arg=""
+    fi
+
+    # Apply logging FIRST so even early errors land in the file.
+    # --log without a value means the default path; env var acts as default.
+    if [ -n "$log_arg" ]; then
+        enable_logging "$log_arg" 0
+    elif [ -n "${LOG_FILE:-}" ]; then
+        enable_logging "$LOG_FILE" 0
+    fi
+
+    # Help / version must work without root/detection side effects.
+    if [ "$arg" = "--help" ] || [ "$arg" = "-h" ]; then
         print_banner
-        configure_internet_resolve_mode
-        exit 0
-    elif [ "$1" = "--status" ]; then
-        print_banner
-        show_service_status
-        exit 0
-    elif [ "$1" = "--test" ]; then
-        print_banner
-        test_dns_resolution
-        exit 0
-    elif [ "$1" = "--rollback" ]; then
-        print_banner
-        rollback_config
-        exit 0
-    elif [ "$1" = "--local-zone" ]; then
-        print_banner
-        setup_local_zone_bind9
-        exit 0
-    elif [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
-        print_banner
-        echo "Usage: $0 [OPTION]"
-        echo ""
-        echo "Options:"
-        echo "  --internet-resolve   Configure Internet Resolve-Only forwarder"
-        echo "  --local-zone         Configure Local LAN DNS Zone (BIND9)"
-        echo "  --status             View DNS services status & port 53 listeners"
-        echo "  --test               Test local DNS resolution"
-        echo "  --rollback           Restore previous DNS configuration"
-        echo "  -h, --help           Display this help message"
+        print_usage
         exit 0
     fi
+    if [ "$arg" = "--version" ] || [ "$arg" = "-V" ]; then
+        print_version
+        exit 0
+    fi
+
+    # Reject unknown flags instead of silently falling into the menu.
+    case "$arg" in
+        ""|--internet-resolve|--local-zone|--status|--config|--test|--rollback)
+            ;;
+        -*)
+            log_error "Unknown option: ${arg}"
+            print_usage >&2
+            exit 1
+            ;;
+        *)
+            # Non-flag argument: treat as unknown (flags are the only CLI mode).
+            log_error "Unknown argument: ${arg}"
+            print_usage >&2
+            exit 1
+            ;;
+    esac
+
+    detect_environment
+
+    case "$arg" in
+        --internet-resolve)
+            print_banner
+            configure_internet_resolve_mode
+            exit 0
+            ;;
+        --status)
+            print_banner
+            show_status_config basic
+            exit 0
+            ;;
+        --config)
+            print_banner
+            show_status_config full
+            exit 0
+            ;;
+        --test)
+            print_banner
+            test_dns_resolution
+            exit 0
+            ;;
+        --rollback)
+            print_banner
+            rollback_config
+            exit 0
+            ;;
+        --local-zone)
+            print_banner
+            setup_local_zone_bind9
+            exit 0
+            ;;
+    esac
 
     # Interactive Menu Loop
     while true; do
@@ -962,10 +2208,11 @@ main() {
         echo "    7) Show BIND9 Status"
         echo "    8) Show DNSMASQ Status"
         echo "    9) Setup Local LAN Zone (BIND9)"
+        echo "    10) Show Current Configuration"
         echo "    0) Exit / Cancel"
         print_separator
 
-        read -p "  Choose an option [0-9, or 'c' to exit]: " option
+        read -p "  Choose an option [0-10, or 'c' to exit]: " option
 
         case "$option" in
             1)
@@ -983,7 +2230,7 @@ main() {
                 test_dns_resolution
                 ;;
             5)
-                show_service_status
+                show_status_config basic
                 ;;
             6)
                 rollback_config
@@ -996,6 +2243,9 @@ main() {
                 ;;
             9)
                 setup_local_zone_bind9
+                ;;
+            10)
+                show_status_config full
                 ;;
             0|c|C|cancel|CANCEL|q|Q|quit|QUIT|exit|EXIT)
                 echo ""
