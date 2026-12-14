@@ -1512,7 +1512,7 @@ show_current_config() {
             /forwarders[[:space:]]*\{/ {in_fwd=1; next}
             in_fwd && /^\s*\};/ {in_fwd=0}
             in_fwd {gsub(/[;[:space:]]/, "", $0); if ($0 != "") print $0}
-        ' "$BIND_OPTIONS_FILE" 2>/dev/null | tr '\n' ' ')
+        ' "$BIND_OPTIONS_FILE" 2>/dev/null | tr '\n' ' ') || true
         [ -n "$upstreams" ] && echo "    Upstream DNS  : ${upstreams}"
         # allow-query / allow-recursion (first block, single-line summary)
         for stmt in allow-query allow-recursion; do
@@ -1528,7 +1528,7 @@ show_current_config() {
                 }
                 in_acl && /\};/ { sub(/\};.*$/, ""); buf = buf $0; print buf; exit }
                 in_acl {buf = buf $0 " "}
-            ' "$BIND_OPTIONS_FILE" 2>/dev/null | tr -s ' \t' ' ' | sed 's/^ *//;s/ *$//')
+            ' "$BIND_OPTIONS_FILE" 2>/dev/null | tr -s ' \t' ' ' | sed 's/^ *//;s/ *$//') || true
             [ -n "$acl_val" ] && echo "    ${stmt}: ${acl_val}"
         done
         echo "    Includes in master/options file:"
@@ -1547,7 +1547,7 @@ show_current_config() {
         fi
         grep -qE '^no-resolv' "$DNSMASQ_CONF" 2>/dev/null && echo "    no-resolv     : yes (ignores /etc/resolv.conf)" || true
         local dm_servers
-        dm_servers=$(grep -E '^server=' "$DNSMASQ_CONF" 2>/dev/null | cut -d= -f2- | tr '\n' ' ')
+        dm_servers=$(grep -E '^server=' "$DNSMASQ_CONF" 2>/dev/null | cut -d= -f2- | tr '\n' ' ') || true
         [ -n "$dm_servers" ] && echo "    Upstream DNS  : ${dm_servers}"
         grep -E '^(cache-size|neg-ttl|listen-address|conf-dir)=' "$DNSMASQ_CONF" 2>/dev/null \
             | sed 's/^/    /' || true
@@ -1848,10 +1848,10 @@ setup_local_zone_bind9() {
     # Strip a trailing dot typed by the admin so file names stay canonical.
     zone_name="${zone_name%.}"
     local zone_file="${ZONES_DB_DIR}/db.${zone_name}"
-    # Serial: YYYYMMDDHHMMSS — unique per run so secondaries/clients always
-    # see a new version (the old fixed "...01" suffix never changed).
+    # Serial: date-based within BIND's 32-bit range (see new_zone_serial),
+    # increasing per run so secondaries/clients always see a new version.
     local serial
-    serial="$(date +%Y%m%d%H%M%S)"
+    serial="$(new_zone_serial)"
 
     mkdir -p "$ZONES_DB_DIR"
 
@@ -1869,16 +1869,37 @@ setup_local_zone_bind9() {
 
     # Remove any pre-existing block for this zone before re-adding
     # (operates on the temp copy; live file untouched until install).
+    # NOTE: brace counting is required — a `.*?\};` regex stops at the
+    # inner `allow-update { none; };` and leaves a stray outer `}`.
     if command -v python3 &> /dev/null; then
         python3 - "$local_tmp" "$zone_name" <<'PYEOF'
 import re, sys
 path, zone = sys.argv[1], sys.argv[2]
 with open(path) as f:
-    content = f.read()
-pattern = re.compile(r'zone\s+"' + re.escape(zone) + r'"\s*\{.*?\};\s*', re.DOTALL)
-content = pattern.sub('', content)
+    lines = f.readlines()
+out = []
+i = 0
+pat = re.compile(r'^\s*zone\s+"' + re.escape(zone) + r'"\s*\{')
+while i < len(lines):
+    if pat.search(lines[i]):
+        # Skip until the matching closing brace (counting nested braces).
+        depth = 0
+        started = False
+        while i < len(lines):
+            for ch in lines[i]:
+                if ch == '{':
+                    depth += 1
+                    started = True
+                elif ch == '}':
+                    depth -= 1
+            i += 1
+            if started and depth <= 0:
+                break
+        continue
+    out.append(lines[i])
+    i += 1
 with open(path, 'w') as f:
-    f.write(content)
+    f.writelines(out)
 PYEOF
     fi
 
@@ -2073,7 +2094,896 @@ EOF
     fi
 }
 
-# ----------------------------- Main Entry Point -------------------------------
+# ----------------------------- Zone Management (list / records / PTR sync) -----
+# Additive helpers for zones ALREADY created by setup_local_zone_bind9.
+# They never change that function's behaviour; every edit goes through the
+# same temp-file + validate + atomic-install + transaction pattern.
+
+# list_registered_zones
+#   Prints "zone_name<TAB>zone_file" for every zone block found in
+#   $NAMED_LOCAL_FILE (forward and reverse alike), in file order.
+list_registered_zones() {
+    [ -n "${NAMED_LOCAL_FILE:-}" ] && [ -f "$NAMED_LOCAL_FILE" ] || return 0
+    awk '
+        /^[[:space:]]*zone[[:space:]]+"/ {
+            name=$0; sub(/^[[:space:]]*zone[[:space:]]+"/, "", name); sub(/".*$/, "", name); cur=name; file=""
+            getline_line=NR
+            next
+        }
+        cur != "" && /^[[:space:]]*file[[:space:]]+"/ {
+            f=$0; sub(/^[[:space:]]*file[[:space:]]+"/, "", f); sub(/".*$/, "", f); file=f
+            print cur "\t" file
+            cur=""
+        }
+    ' "$NAMED_LOCAL_FILE" 2>/dev/null || grep -E '^[[:space:]]*zone[[:space:]]+"' "$NAMED_LOCAL_FILE" 2>/dev/null \
+        | sed -E 's/^[[:space:]]*zone[[:space:]]+"([^"]+)".*/\1\t/' || true
+    return 0
+}
+
+# zone_file_for NAME -> echoes file path or empty; rc 0 if registered.
+zone_file_for() {
+    local want="$1" name="" file=""
+    while IFS=$'\t' read -r name file; do
+        [ "$name" = "$want" ] && { printf '%s' "$file"; return 0; }
+    done <<< "$(list_registered_zones)"
+    return 1
+}
+
+# is_reverse_zone_name NAME
+is_reverse_zone_name() {
+    case "$1" in *.in-addr.arpa) return 0 ;; *) return 1 ;; esac
+}
+
+# reverse_zone_for_ip IP -> e.g. 192.168.10.5 -> 10.168.192.in-addr.arpa
+reverse_zone_for_ip() {
+    local o1="" o2="" o3="" o4=""
+    IFS='.' read -r o1 o2 o3 o4 <<< "$1"
+    printf '%s.%s.%s.in-addr.arpa' "$o3" "$o2" "$o1"
+}
+
+# reverse_file_for_ip IP -> $ZONES_DB_DIR/db.<o1>.<o2>.<o3>
+reverse_file_for_ip() {
+    local o1="" o2="" o3="" o4=""
+    IFS='.' read -r o1 o2 o3 o4 <<< "$1"
+    printf '%s/db.%s.%s.%s' "${ZONES_DB_DIR}" "$o1" "$o2" "$o3"
+}
+
+# new_zone_serial [CURRENT]
+#   Echoes a fresh SOA serial guaranteed to fit BIND's 32-bit unsigned
+#   range (max 4294967295). Format: YYYYMMDDNN (10 digits: date + counter
+#   00-99) — stays in range until 2107, unlike a full YYYYMMDDHHMMSS
+#   timestamp (~2e13) which BIND rejects as "out of range". If CURRENT is
+#   given and the date-based value would not exceed it, CURRENT+1 is used
+#   (wrapping to 1 only past the 32-bit maximum as a last resort).
+new_zone_serial() {
+    local cur="${1:-}"
+    local base=""
+    base="$(date +%Y%m%d)01"
+    # Same-day second call within the transaction: nudge by seconds-of-hour
+    # via %H%M would overflow the NN field; instead ensure monotonicity
+    # against CURRENT below, and use %S-derived low digits when no CURRENT.
+    if [ -z "$cur" ]; then
+        base="$(date +%Y%m%d%H)"
+        # %H is 00-23, giving YYYYMMDDHH (10 digits) — unique per hour,
+        # safely under 4294967295 (max 21071231xx in year 2107 is still
+        # ~2.1e9; today's values are ~2.0e9).
+        printf '%s' "$base"
+        return 0
+    fi
+    if [[ "$cur" =~ ^[0-9]+$ ]] && [ "$base" -le "$cur" ] 2>/dev/null; then
+        if [ "$cur" -lt 4294967295 ]; then
+            printf '%s' "$((cur + 1))"
+        else
+            printf '1'
+        fi
+        return 0
+    fi
+    printf '%s' "$base"
+    return 0
+}
+
+# _bump_zone_serial FILE
+#   Rewrites the SOA serial in FILE (in place via caller-owned temp is the
+#   caller's job; here we just bump on the given file). Uses a timestamp
+#   serial strictly greater than the current one when possible.
+_bump_zone_serial() {
+    local zf="$1"
+    [ -f "$zf" ] || return 0
+    local cur=""
+    cur="$(grep -E '^[[:space:]]*[0-9]+[[:space:]]+;[[:space:]]*Serial' "$zf" 2>/dev/null \
+        | head -n 1 | awk '{print $1}' || true)"
+    local newser=""
+    newser="$(new_zone_serial "$cur")"
+    awk -v ns="$newser" '
+        !done && /^[[:space:]]*[0-9]+[[:space:]]+;[[:space:]]*Serial/ {
+            sub(/^[[:space:]]*[0-9]+/, "                         " ns); done=1
+        }
+        {print}
+    ' "$zf" > "${zf}.bump.$$" 2>/dev/null && mv -f "${zf}.bump.$$" "$zf" 2>/dev/null || rm -f "${zf}.bump.$$" 2>/dev/null || true
+    return 0
+}
+
+# _reload_bind9_for_zones
+#   Validates full config, reloads BIND. Returns 1 if validation fails.
+_reload_bind9_for_zones() {
+    if command -v named-checkconf &> /dev/null; then
+        if ! named-checkconf 2>/dev/null; then
+            log_error "BIND9 configuration validation failed (named-checkconf)."
+            return 1
+        fi
+    fi
+    systemctl reload "$BIND_SERVICE" 2>/dev/null || systemctl restart "$BIND_SERVICE" 2>/dev/null || true
+    return 0
+}
+
+# zone_ptr_sync FORWARD_ZONE HOST IP [REVERSE_ZONE]
+#   Ensures the reverse zone (explicit or derived from IP) has a PTR for
+#   HOST.FORWARD_ZONE. No-op (rc 0) when the reverse zone is not registered.
+#   PTR lines are replaced (not duplicated) and the serial bumped.
+zone_ptr_sync() {
+    local fwd_zone="$1" host="$2" ip="$3" rev_zone_arg="${4:-}"
+    local rev_zone="" rev_file=""
+    if [ -n "$rev_zone_arg" ]; then
+        rev_zone="$rev_zone_arg"
+        rev_file="$(zone_file_for "$rev_zone" 2>/dev/null || true)"
+    else
+        rev_zone="$(reverse_zone_for_ip "$ip")"
+        rev_file="$(zone_file_for "$rev_zone" 2>/dev/null || true)"
+        [ -n "$rev_file" ] || rev_file="$(reverse_file_for_ip "$ip")"
+    fi
+    # Only sync when the reverse zone is actually registered (never invent one).
+    zone_file_for "$rev_zone" >/dev/null 2>&1 || return 0
+    [ -n "$rev_file" ] && [ -f "$rev_file" ] || return 0
+
+    local last_octet=""
+    IFS='.' read -r _ _ _ last_octet <<< "$ip"
+    backup_file "$rev_file"
+    local rtmp=""
+    make_tmp_for "$rev_file" rtmp || return 1
+    cp "$rev_file" "$rtmp" || return 1
+    # Drop any existing PTR line for this octet/name, then append fresh.
+    grep -vE "^[[:space:]]*${last_octet}[[:space:]]+IN[[:space:]]+PTR[[:space:]]+${host}\.${fwd_zone}\." "$rtmp" > "${rtmp}.new" 2>/dev/null || cp "$rtmp" "${rtmp}.new"
+    echo "${last_octet}    IN      PTR     ${host}.${fwd_zone}." >> "${rtmp}.new"
+    mv -f "${rtmp}.new" "$rtmp" 2>/dev/null || true
+    if command -v named-checkzone &> /dev/null; then
+        named-checkzone "$rev_zone" "$rtmp" &> /dev/null || {
+            log_warn "Reverse zone check failed for ${rev_zone}; PTR sync skipped."
+            return 1
+        }
+    fi
+    atomic_install "$rtmp" "$rev_file" || return 1
+    _bump_zone_serial "$rev_file"
+    fixup_zone_file "$rev_file"
+    log_success "PTR synced: ${ip} -> ${host}.${fwd_zone}."
+    return 0
+}
+
+# _zone_records_from_file FILE
+#   Lists records from a zone DB file: "type<TAB>name<TAB>value".
+#   Covers A, AAAA, CNAME, MX, TXT, SRV, PTR (value = RDATA rest of line).
+_zone_records_from_file() {
+    local zf="$1"
+    [ -f "$zf" ] || return 0
+    awk '
+        /^[[:space:]]*[A-Za-z0-9_.-]+[[:space:]]+IN[[:space:]]+(A|AAAA|CNAME|MX|TXT|SRV)[[:space:]]+/ {
+            t=$3; n=$1
+            # RDATA: everything after the TYPE field.
+            line=$0
+            sub(/^[[:space:]]*[^[:space:]]+[[:space:]]+IN[[:space:]]+(A|AAAA|CNAME|MX|TXT|SRV)[[:space:]]+/, "", line)
+            print t "\t" n "\t" line; next
+        }
+        /^[[:space:]]*[0-9]+[[:space:]]+IN[[:space:]]+PTR[[:space:]]+/ {
+            n=$1
+            line=$0
+            sub(/^[[:space:]]*[^[:space:]]+[[:space:]]+IN[[:space:]]+PTR[[:space:]]+/, "", line)
+            print "PTR\t" n "\t" line; next
+        }
+    ' "$zf" 2>/dev/null || true
+    return 0
+}
+
+# --- Record-value validators (for prompt_validated) ---------------------------
+
+# is_valid_fqdn_or_target: absolute or relative DNS target name.
+# Accepts "host", "host.zone", "host.zone." forms; rejects spaces/semicolons.
+is_valid_dns_target() {
+    local t="$1"
+    t="${t%.}"
+    [ -n "$t" ] || return 1
+    [[ "$t" =~ ^[A-Za-z0-9_]([A-Za-z0-9_.-]*[A-Za-z0-9_])?$ ]] || return 1
+    case "$t" in *..*) return 1 ;; esac
+    return 0
+}
+
+# MX RDATA: "<preference> <target>"
+is_valid_mx_rdata() {
+    local p="" target=""
+    read -r p target <<< "$1"
+    [[ "$p" =~ ^[0-9]+$ ]] || return 1
+    [ "$p" -ge 0 ] 2>/dev/null && [ "$p" -le 65535 ] 2>/dev/null || return 1
+    is_valid_dns_target "$target"
+}
+
+# SRV RDATA: "<priority> <weight> <port> <target>"
+is_valid_srv_rdata() {
+    local pri="" wgt="" port="" target="" extra=""
+    read -r pri wgt port target extra <<< "$1"
+    [ -z "${extra:-}" ] || return 1
+    [[ "$pri" =~ ^[0-9]+$ ]] && [[ "$wgt" =~ ^[0-9]+$ ]] && [[ "$port" =~ ^[0-9]+$ ]] || return 1
+    [ "$pri" -le 65535 ] 2>/dev/null && [ "$wgt" -le 65535 ] 2>/dev/null && [ "$port" -le 65535 ] 2>/dev/null || return 1
+    is_valid_dns_target "$target"
+}
+
+# TXT RDATA: any non-empty text without a bare double-quote breakout risk.
+# Quotes inside are escaped by the caller when writing; here we just
+# require non-empty and no newline (read() already strips newlines).
+is_valid_txt_rdata() {
+    [ -n "$1" ] || return 1
+    case "$1" in *'"'*) return 1 ;; esac
+    return 0
+}
+
+# Ensure a trailing dot on a DNS target (for CNAME/MX/SRV/PTR RDATA).
+ensure_fqdn_dot() {
+    local t="$1"
+    case "$t" in *. ) printf '%s' "$t" ;; *) printf '%s.' "$t" ;; esac
+}
+
+# _zone_remove_record FILE ZONE TYPE NAME
+#   Rewrites FILE (via temp in same dir, caller installs) without the
+#   NAME+TYPE line(s). Echoes the temp path. Caller must validate+install.
+_zone_remove_to_tmp() {
+    local zfile="$1" ztype="$2" zname="$3"
+    local tmp=""
+    make_tmp_for "$zfile" tmp || return 1
+    cp "$zfile" "$tmp" || return 1
+    grep -vE "^[[:space:]]*${zname}[[:space:]]+IN[[:space:]]+${ztype}[[:space:]]+" "$tmp" > "${tmp}.del" 2>/dev/null || cp "$tmp" "${tmp}.del"
+    mv -f "${tmp}.del" "$tmp" 2>/dev/null || true
+    printf '%s' "$tmp"
+    return 0
+}
+
+# _zone_install_editedtmp TMP ZONE FILE
+#   Validates TMP as ZONE, atomically installs over FILE, bumps serial,
+#   fixups ownership. Returns 1 on validation/install failure.
+_zone_install_editedtmp() {
+    local tmp="$1" zone="$2" file="$3"
+    if command -v named-checkzone &> /dev/null; then
+        if ! named-checkzone "$zone" "$tmp" &> /dev/null; then
+            log_error "Zone validation failed; no changes installed."
+            return 1
+        fi
+    fi
+    atomic_install "$tmp" "$file" || return 1
+    _bump_zone_serial "$file"
+    fixup_zone_file "$file"
+    return 0
+}
+
+# manage_zones_bind9
+#   Interactive manager for existing zones: list zones, show records,
+#   add/remove A records (with PTR sync), and sync PTRs. Reuses the same
+#   prompt/atomic/transaction machinery as zone creation.
+manage_zones_bind9() {
+    log_info "Managing existing BIND9 zones..."
+    echo -e "  ${DIM}Tip: Type 'c' or 'cancel' at any prompt to abort.${RESET}\n"
+
+    if ! command -v named &> /dev/null; then
+        log_warn "BIND9 is not installed. Installing now..."
+        install_bind9 || return 1
+    fi
+    ensure_named_local_file || return 1
+
+    local zones_list=""
+    zones_list="$(list_registered_zones)"
+    if [ -z "$zones_list" ]; then
+        log_warn "No zones are registered yet in ${NAMED_LOCAL_FILE}."
+        log_info "Create one first with 'Setup Local LAN Zone' (menu 9)."
+        return 0
+    fi
+
+    echo -e "${BOLD}  Registered zones:${RESET}"
+    local idx=0 zname="" zfile=""
+    local -a _znames=() _zfiles=()
+    while IFS=$'\t' read -r zname zfile; do
+        [ -n "$zname" ] || continue
+        idx=$((idx+1))
+        _znames+=("$zname"); _zfiles+=("$zfile")
+        if is_reverse_zone_name "$zname"; then
+            echo "    ${idx}) ${zname}  (reverse)  -> ${zfile:-?}"
+        else
+            echo "    ${idx}) ${zname}  -> ${zfile:-?}"
+        fi
+    done <<< "$zones_list"
+
+    local choice=""
+    if ! prompt_validated "  Select zone number [1-${#_znames[@]}, or 'c' to cancel]: " choice \
+            is_positive_int "Invalid selection (enter a number from the list)." "" \
+            "  Select zone number [1-${#_znames[@]}, or 'c' to cancel]: "; then
+        return 0
+    fi
+    if [ "$choice" -lt 1 ] || [ "$choice" -gt "${#_znames[@]}" ]; then
+        log_error "Invalid selection."
+        return 1
+    fi
+    local sel_zone="${_znames[$((choice-1))]}"
+    local sel_file="${_zfiles[$((choice-1))]}"
+    [ -n "$sel_file" ] || sel_file="${ZONES_DB_DIR}/db.${sel_zone}"
+    if [ ! -f "$sel_file" ]; then
+        log_error "Zone file for '${sel_zone}' not found at ${sel_file}."
+        return 1
+    fi
+
+    local action=""
+    echo ""
+    echo -e "${BOLD}  Zone '${sel_zone}' (${sel_file})${RESET}"
+    echo "    1) List records"
+    echo "    2) Add A record"
+    echo "    3) Remove A record"
+    echo "    4) Sync PTR records (from A records in this file)"
+    if is_reverse_zone_name "$sel_zone"; then
+        echo "    5) Remove PTR record"
+    else
+        echo "    5) Add AAAA record (IPv6)"
+        echo "    6) Add CNAME record"
+        echo "    7) Add MX record"
+        echo "    8) Add TXT record"
+        echo "    9) Add SRV record"
+        echo "    10) Remove record (any type)"
+    fi
+    echo "    0) Cancel"
+    local _act_max="4"
+    if is_reverse_zone_name "$sel_zone"; then
+        _act_max="5"
+    else
+        _act_max="10"
+    fi
+    if ! prompt_choice "  Choose action [0-${_act_max}, or 'c' to cancel]: " action; then
+        return 0
+    fi
+
+    case "$action" in
+        1)
+            echo ""
+            echo -e "${BOLD}  Records in ${sel_zone}:${RESET}"
+            grep -E 'IN[[:space:]]+(A|AAAA|CNAME|MX|TXT|SRV|PTR|NS)[[:space:]]+' "$sel_file" 2>/dev/null || echo "    (none)"
+            ;;
+        2)
+            if is_reverse_zone_name "$sel_zone"; then
+                log_warn "Add-record is for forward zones. Use a forward zone, or sync PTRs from it."
+                return 0
+            fi
+            txn_begin
+            local new_host="" new_ip=""
+            if ! prompt_validated "  Hostname label (e.g. mail-01, or 'c' to cancel): " new_host \
+                    is_valid_hostname_label "Invalid hostname label (letters/digits/hyphens only)."; then
+                txn_abort_quiet
+                return 0
+            fi
+            if ! prompt_validated "  IPv4 for ${new_host}.${sel_zone} (or 'c' to cancel): " new_ip \
+                    is_valid_ipv4 "Invalid IPv4 address." "" "  IPv4 for ${new_host}.${sel_zone} (or 'c' to cancel): "; then
+                txn_abort_quiet
+                return 0
+            fi
+            backup_file "$sel_file"
+            local ztmp=""
+            make_tmp_for "$sel_file" ztmp || { txn_abort_quiet; return 1; }
+            cp "$sel_file" "$ztmp" || { txn_abort_quiet; return 1; }
+            # Replace any existing A line for this host, then append fresh.
+            grep -vE "^[[:space:]]*${new_host}[[:space:]]+IN[[:space:]]+A[[:space:]]+${new_ip}[[:space:]]*$" "$ztmp" > "${ztmp}.new" 2>/dev/null || cp "$ztmp" "${ztmp}.new"
+            echo "${new_host}    IN      A       ${new_ip}" >> "${ztmp}.new"
+            mv -f "${ztmp}.new" "$ztmp" 2>/dev/null || true
+            if command -v named-checkzone &> /dev/null; then
+                if ! named-checkzone "$sel_zone" "$ztmp" &> /dev/null; then
+                    log_error "Zone validation failed; no changes installed."
+                    txn_abort_quiet
+                    return 1
+                fi
+            fi
+            atomic_install "$ztmp" "$sel_file" || { txn_abort_quiet; return 1; }
+            _bump_zone_serial "$sel_file"
+            fixup_zone_file "$sel_file"
+            log_success "Added A record: ${new_host}.${sel_zone} -> ${new_ip}"
+            zone_ptr_sync "$sel_zone" "$new_host" "$new_ip" || true
+            _reload_bind9_for_zones || { txn_abort_quiet; return 1; }
+            txn_commit
+            ;;
+        3)
+            if is_reverse_zone_name "$sel_zone"; then
+                log_warn "Use option 5 to remove PTR records from a reverse zone."
+                return 0
+            fi
+            txn_begin
+            local del_host=""
+            if ! prompt_validated "  Hostname label to remove (or 'c' to cancel): " del_host \
+                    is_valid_hostname_label "Invalid hostname label (letters/digits/hyphens only)."; then
+                txn_abort_quiet
+                return 0
+            fi
+            backup_file "$sel_file"
+            local ztmp2=""
+            make_tmp_for "$sel_file" ztmp2 || { txn_abort_quiet; return 1; }
+            cp "$sel_file" "$ztmp2" || { txn_abort_quiet; return 1; }
+            grep -vE "^[[:space:]]*${del_host}[[:space:]]+IN[[:space:]]+A[[:space:]]+" "$ztmp2" > "${ztmp2}.del" 2>/dev/null || cp "$ztmp2" "${ztmp2}.del"
+            if cmp -s "$ztmp2" "${ztmp2}.del"; then
+                log_warn "No A record for '${del_host}' found in ${sel_zone}; nothing removed."
+                txn_abort_quiet
+                return 0
+            fi
+            mv -f "${ztmp2}.del" "$ztmp2" 2>/dev/null || true
+            if command -v named-checkzone &> /dev/null; then
+                if ! named-checkzone "$sel_zone" "$ztmp2" &> /dev/null; then
+                    log_error "Zone validation failed; no changes installed."
+                    txn_abort_quiet
+                    return 1
+                fi
+            fi
+            atomic_install "$ztmp2" "$sel_file" || { txn_abort_quiet; return 1; }
+            _bump_zone_serial "$sel_file"
+            fixup_zone_file "$sel_file"
+            log_success "Removed A record for ${del_host}.${sel_zone}."
+            _reload_bind9_for_zones || { txn_abort_quiet; return 1; }
+            txn_commit
+            ;;
+        4)
+            if is_reverse_zone_name "$sel_zone"; then
+                log_warn "PTR sync runs from a forward zone (it reads A records)."
+                return 0
+            fi
+            txn_begin
+            local synced=0 _rtype="" _rname="" _rval=""
+            while IFS=$'\t' read -r _rtype _rname _rval; do
+                [ "$_rtype" = "A" ] || continue
+                [ -n "$_rname" ] && [ -n "$_rval" ] || continue
+                case "$_rname" in @) continue ;; esac
+                if zone_ptr_sync "$sel_zone" "$_rname" "$_rval"; then
+                    synced=$((synced+1))
+                fi
+            done <<< "$(_zone_records_from_file "$sel_file")"
+            if [ "$synced" -gt 0 ]; then
+                _reload_bind9_for_zones || { txn_abort_quiet; return 1; }
+                log_success "PTR sync complete (${synced} record(s) processed)."
+                txn_commit
+            else
+                log_warn "No PTRs synced (no matching reverse zone registered, or no A records)."
+                txn_abort_quiet
+            fi
+            ;;
+        5|6|7|8|9)
+            # Action 5 means different things per zone kind (menu above):
+            #   reverse zone -> 5 = Remove PTR record
+            #   forward zone -> 5 = Add AAAA, 6 = CNAME, 7 = MX, 8 = TXT, 9 = SRV
+            if is_reverse_zone_name "$sel_zone"; then
+                if [ "$action" != "5" ]; then
+                    log_warn "Reverse zones only support PTR removal (option 5)."
+                    return 0
+                fi
+                txn_begin
+                local del_octet=""
+                if ! prompt_validated "  Last octet to remove (0-255, or 'c' to cancel): " del_octet \
+                        is_valid_octet "Invalid octet (0-255 expected)."; then
+                    txn_abort_quiet
+                    return 0
+                fi
+                backup_file "$sel_file"
+                local rtmp2=""
+                make_tmp_for "$sel_file" rtmp2 || { txn_abort_quiet; return 1; }
+                cp "$sel_file" "$rtmp2" || { txn_abort_quiet; return 1; }
+                grep -vE "^[[:space:]]*${del_octet}[[:space:]]+IN[[:space:]]+PTR[[:space:]]+" "$rtmp2" > "${rtmp2}.del" 2>/dev/null || cp "$rtmp2" "${rtmp2}.del"
+                if cmp -s "$rtmp2" "${rtmp2}.del"; then
+                    log_warn "No PTR record for octet ${del_octet} found; nothing removed."
+                    txn_abort_quiet
+                    return 0
+                fi
+                mv -f "${rtmp2}.del" "$rtmp2" 2>/dev/null || true
+                if command -v named-checkzone &> /dev/null; then
+                    if ! named-checkzone "$sel_zone" "$rtmp2" &> /dev/null; then
+                        log_error "Zone validation failed; no changes installed."
+                        txn_abort_quiet
+                        return 1
+                    fi
+                fi
+                atomic_install "$rtmp2" "$sel_file" || { txn_abort_quiet; return 1; }
+                _bump_zone_serial "$sel_file"
+                fixup_zone_file "$sel_file"
+                log_success "Removed PTR record for octet ${del_octet}."
+                _reload_bind9_for_zones || { txn_abort_quiet; return 1; }
+                txn_commit
+                return 0
+            fi
+            # --- Forward zone: Add AAAA / CNAME / MX / TXT / SRV ---
+            txn_begin
+            local rtype="" rhost="" rvalue="" rprompt="" rvalidator="" rerr=""
+            case "$action" in
+                5) rtype="AAAA";  rprompt="IPv6 address";        rvalidator="is_valid_ipv6";     rerr="Invalid IPv6 address." ;;
+                6) rtype="CNAME"; rprompt="Target hostname";     rvalidator="is_valid_dns_target"; rerr="Invalid target name." ;;
+                7) rtype="MX";    rprompt="MX value (pref target, e.g. 10 mail.lks.local)"; rvalidator="is_valid_mx_rdata"; rerr="Invalid MX value (expected '<preference> <target>')." ;;
+                8) rtype="TXT";   rprompt="TXT text";            rvalidator="is_valid_txt_rdata"; rerr="Invalid TXT text (non-empty, no internal double-quotes)." ;;
+                9) rtype="SRV";   rprompt="SRV value (priority weight port target)"; rvalidator="is_valid_srv_rdata"; rerr="Invalid SRV value (expected '<priority> <weight> <port> <target>')." ;;
+            esac
+            local _host_validator="is_valid_hostname_label" _host_err="Invalid hostname label (letters/digits/hyphens only)."
+            local _host_prompt="  Hostname label (e.g. web-01, or 'c' to cancel): "
+            if [ "$rtype" = "SRV" ]; then
+                _host_validator="is_valid_srv_owner"
+                _host_err="Invalid SRV owner (e.g. _sip._tcp)."
+                _host_prompt="  SRV owner (e.g. _sip._tcp, or 'c' to cancel): "
+            fi
+            if ! prompt_validated "$_host_prompt" rhost \
+                    "$_host_validator" "$_host_err"; then
+                txn_abort_quiet
+                return 0
+            fi
+            # CNAME exclusivity: a name with other data cannot also be a CNAME
+            # (and vice versa). Warn early; named-checkzone is the backstop.
+            if [ "$rtype" = "CNAME" ] && grep -qE "^[[:space:]]*${rhost}[[:space:]]+IN[[:space:]]+(A|AAAA|MX|TXT|SRV)[[:space:]]+" "$sel_file" 2>/dev/null; then
+                log_warn "'${rhost}' already has other record types; a CNAME cannot coexist with them."
+                txn_abort_quiet
+                return 0
+            fi
+            if [ "$rtype" != "CNAME" ] && grep -qE "^[[:space:]]*${rhost}[[:space:]]+IN[[:space:]]+CNAME[[:space:]]+" "$sel_file" 2>/dev/null; then
+                log_warn "'${rhost}' is a CNAME alias; remove it before adding ${rtype} records."
+                txn_abort_quiet
+                return 0
+            fi
+            if ! prompt_validated "  ${rprompt} for ${rhost}.${sel_zone} (or 'c' to cancel): " rvalue \
+                    "$rvalidator" "$rerr" "" "  ${rprompt} for ${rhost}.${sel_zone} (or 'c' to cancel): "; then
+                txn_abort_quiet
+                return 0
+            fi
+            # Normalize RDATA targets to absolute (trailing dot) where apt.
+            local rdata="$rvalue"
+            case "$rtype" in
+                CNAME)
+                    rdata="$(ensure_fqdn_dot "$(printf '%s' "$rvalue" | tr -d ' \t')")"
+                    ;;
+                MX)
+                    local _mxp="" _mxt=""
+                    read -r _mxp _mxt <<< "$rvalue"
+                    rdata="${_mxp} $(ensure_fqdn_dot "$_mxt")"
+                    ;;
+                SRV)
+                    local _sp="" _sw="" _spo="" _st=""
+                    read -r _sp _sw _spo _st <<< "$rvalue"
+                    rdata="${_sp} ${_sw} ${_spo} $(ensure_fqdn_dot "$_st")"
+                    ;;
+                TXT)
+                    rdata="\"${rvalue}\""
+                    ;;
+            esac
+            backup_file "$sel_file"
+            local rtmp3=""
+            make_tmp_for "$sel_file" rtmp3 || { txn_abort_quiet; return 1; }
+            cp "$sel_file" "$rtmp3" || { txn_abort_quiet; return 1; }
+            printf '%s    IN      %s       %s\n' "$rhost" "$rtype" "$rdata" >> "$rtmp3"
+            if ! _zone_install_editedtmp "$rtmp3" "$sel_zone" "$sel_file"; then
+                txn_abort_quiet
+                return 1
+            fi
+            log_success "Added ${rtype} record: ${rhost}.${sel_zone} -> ${rdata}"
+            _reload_bind9_for_zones || { txn_abort_quiet; return 1; }
+            txn_commit
+            ;;
+        10)
+            # --- Remove record (any type) ---
+            if is_reverse_zone_name "$sel_zone"; then
+                log_warn "Use option 5 to remove PTR records from a reverse zone."
+                return 0
+            fi
+            txn_begin
+            local gtype="" gname=""
+            if ! prompt_value "  Record type to remove (A/AAAA/CNAME/MX/TXT/SRV, or 'c' to cancel): " gtype; then
+                txn_abort_quiet
+                return 0
+            fi
+            gtype="$(printf '%s' "$gtype" | tr '[:lower:]' '[:upper:]')"
+            case "$gtype" in
+                A|AAAA|CNAME|MX|TXT|SRV) ;;
+                *)
+                    log_error "Invalid type '${gtype}' (expected A, AAAA, CNAME, MX, TXT or SRV)."
+                    txn_abort_quiet
+                    return 1
+                    ;;
+            esac
+            if ! prompt_validated "  Hostname label to remove ${gtype} from (or 'c' to cancel): " gname \
+                    is_valid_hostname_label "Invalid hostname label (letters/digits/hyphens only)."; then
+                txn_abort_quiet
+                return 0
+            fi
+            backup_file "$sel_file"
+            local gtmp=""
+            gtmp="$(_zone_remove_to_tmp "$sel_file" "$gtype" "$gname")" || { txn_abort_quiet; return 1; }
+            # _zone_remove_to_tmp used $(...) so TMP not registered in parent;
+            # register now for EXIT-trap cleanup if install doesn't happen.
+            _owned_tmp_files+=("$gtmp")
+            if cmp -s "$sel_file" "$gtmp"; then
+                log_warn "No ${gtype} record for '${gname}' found in ${sel_zone}; nothing removed."
+                txn_abort_quiet
+                return 0
+            fi
+            if ! _zone_install_editedtmp "$gtmp" "$sel_zone" "$sel_file"; then
+                txn_abort_quiet
+                return 1
+            fi
+            log_success "Removed ${gtype} record for ${gname}.${sel_zone}."
+            _reload_bind9_for_zones || { txn_abort_quiet; return 1; }
+            txn_commit
+            ;;
+        0|"")
+            log_info "Zone management cancelled."
+            ;;
+        *)
+            log_error "Invalid choice: ${action}"
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+# Positive-integer validator for menu selections (used via prompt_validated).
+is_positive_int() {
+    [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 1 ] 2>/dev/null
+}
+
+# SRV owner validator: allows service labels like "_sip._tcp".
+is_valid_srv_owner() {
+    local h="$1"
+    [ -n "$h" ] || return 1
+    case "$h" in *' '*|*';'*|*'@'*) return 1 ;; esac
+    [[ "$h" =~ ^_?[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\._[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$ ]] || return 1
+    return 0
+}
+
+# Octet validator 0-255 (used via prompt_validated).
+is_valid_octet() {
+    [[ "$1" =~ ^[0-9]{1,3}$ ]] && [ "$1" -ge 0 ] 2>/dev/null && [ "$1" -le 255 ] 2>/dev/null
+}
+
+# setup_reverse_zone_bind9
+#   Standalone reverse (PTR) zone creator for an existing subnet, mirroring
+#   the forward-zone flow: register in named.conf.local, build the DB file
+#   atomically, validate, reload. Optionally seeds PTRs from a forward zone.
+setup_reverse_zone_bind9() {
+    log_info "Configuring Reverse (PTR) Zone (BIND9)..."
+    echo -e "  ${DIM}Tip: Type 'c' or 'cancel' at any prompt to abort.${RESET}\n"
+    txn_begin
+
+    if ! command -v named &> /dev/null; then
+        log_warn "BIND9 is not installed. Installing now..."
+        install_bind9 || { txn_abort_quiet; return 1; }
+    fi
+    ensure_named_local_file || { txn_abort_quiet; return 1; }
+
+    # --- Ask subnet: accept a host IP (derive /24) or an explicit network.
+    local net_input=""
+    if ! prompt_value "  Enter a host IP in the subnet (e.g. 192.168.10.1), network 192.168.10.0/24, or 'c' to cancel: " net_input; then
+        log_warn "Reverse zone setup cancelled."
+        txn_abort_quiet
+        return 0
+    fi
+    local o1="" o2="" o3="" o4="" base_ip=""
+    if [[ "$net_input" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)\.([0-9]+)/24$ ]]; then
+        o1="${BASH_REMATCH[1]}"; o2="${BASH_REMATCH[2]}"; o3="${BASH_REMATCH[3]}"; o4="${BASH_REMATCH[4]}"
+        base_ip="${o1}.${o2}.${o3}.0"
+        if [ "$o4" != "0" ]; then
+            log_warn "Network address should end in .0; using ${o1}.${o2}.${o3}.0/24 anyway."
+        fi
+    elif is_valid_ipv4 "$net_input"; then
+        base_ip="$net_input"
+        IFS='.' read -r o1 o2 o3 o4 <<< "$base_ip"
+    else
+        log_error "Invalid input '${net_input}' (expected IPv4 host or x.x.x.0/24 network)."
+        txn_abort_quiet
+        return 1
+    fi
+    # All octets must be ≤255 (network form skips is_valid_ipv4).
+    local _o=""
+    for _o in "$o1" "$o2" "$o3"; do
+        if ! is_valid_octet "$_o"; then
+            log_error "Invalid octet '${_o}' in '${net_input}'."
+            txn_abort_quiet
+            return 1
+        fi
+    done
+    local reverse_zone="${o3}.${o2}.${o1}.in-addr.arpa"
+    local reverse_file="${ZONES_DB_DIR}/db.${o1}.${o2}.${o3}"
+
+    # SOA identity: prefer an existing forward zone's NS/admin if derivable,
+    # otherwise ask (defaults mirror setup_local_zone_bind9).
+    local fwd_guess=""
+    if [ -n "${ZONES_DB_DIR:-}" ] && [ -d "$ZONES_DB_DIR" ]; then
+        local _cand="" _base=""
+        for _cand in "$ZONES_DB_DIR"/db.*; do
+            [ -f "$_cand" ] || continue
+            _base="$(basename "$_cand" | sed 's/^db\.//')"
+            case "$_base" in *in-addr*|*[0-9]) continue ;; esac
+            # Skip reverse-style names (pure dotted-quad suffixes like 192.168.10).
+            if [[ "$_base" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                continue
+            fi
+            # Prefer a registered forward zone when one is known.
+            if zone_file_for "$_base" >/dev/null 2>&1; then
+                fwd_guess="$_base"
+                break
+            fi
+            [ -z "$fwd_guess" ] && fwd_guess="$_base"
+        done
+    fi
+    local ns_host="" admin_email=""
+    if ! prompt_value "  Primary NS hostname short name [default: ns1, or 'c' to cancel]: " ns_host; then
+        log_warn "Reverse zone setup cancelled."
+        txn_abort_quiet
+        return 0
+    fi
+    [ -z "$ns_host" ] && ns_host="ns1"
+    while ! is_valid_hostname_label "$ns_host"; do
+        log_error "Invalid hostname label (letters/digits/hyphens only, no dots or spaces)."
+        if ! prompt_value "  Primary NS hostname short name [default: ns1, or 'c' to cancel]: " ns_host; then
+            log_warn "Reverse zone setup cancelled."
+            txn_abort_quiet
+            return 0
+        fi
+        [ -z "$ns_host" ] && ns_host="ns1"
+    done
+
+    local fwd_zone_prompt=""
+    if [ -n "$fwd_guess" ]; then
+        fwd_zone_prompt="  Forward zone for PTR targets [default: ${fwd_guess}, or 'c' to cancel]: "
+    else
+        fwd_zone_prompt="  Forward zone for PTR targets (e.g. lks.local, or 'c' to cancel): "
+    fi
+    local fwd_zone=""
+    if ! prompt_value "$fwd_zone_prompt" fwd_zone; then
+        log_warn "Reverse zone setup cancelled."
+        txn_abort_quiet
+        return 0
+    fi
+    [ -z "$fwd_zone" ] && fwd_zone="$fwd_guess"
+    if ! is_valid_zone_name "$fwd_zone"; then
+        log_error "Invalid forward zone name '${fwd_zone}'."
+        txn_abort_quiet
+        return 1
+    fi
+    fwd_zone="${fwd_zone%.}"
+
+    if ! prompt_value "  Admin email for SOA [default: admin@${fwd_zone}, or 'c' to cancel]: " admin_email; then
+        log_warn "Reverse zone setup cancelled."
+        txn_abort_quiet
+        return 0
+    fi
+    [ -z "$admin_email" ] && admin_email="admin.${fwd_zone}"
+    local admin_email_soa="${admin_email/@/.}"
+    local ns_fqdn="${ns_host}.${fwd_zone}."
+
+    mkdir -p "$ZONES_DB_DIR"
+
+    # --- Register reverse zone (atomically), replacing any existing block.
+    backup_file "$NAMED_LOCAL_FILE"
+    local rtmp=""
+    make_tmp_for "$NAMED_LOCAL_FILE" rtmp || { txn_abort_quiet; return 1; }
+    cp "$NAMED_LOCAL_FILE" "$rtmp" || { txn_abort_quiet; return 1; }
+    # Brace-counting removal (see setup_local_zone_bind9): a `.*?\};`
+    # regex would stop at `allow-update { none; };` and strand a `}`.
+    if command -v python3 &> /dev/null; then
+        python3 - "$rtmp" "$reverse_zone" <<'PYEOF'
+import re, sys
+path, zone = sys.argv[1], sys.argv[2]
+with open(path) as f:
+    lines = f.readlines()
+out = []
+i = 0
+pat = re.compile(r'^\s*zone\s+"' + re.escape(zone) + r'"\s*\{')
+while i < len(lines):
+    if pat.search(lines[i]):
+        depth = 0
+        started = False
+        while i < len(lines):
+            for ch in lines[i]:
+                if ch == '{':
+                    depth += 1
+                    started = True
+                elif ch == '}':
+                    depth -= 1
+            i += 1
+            if started and depth <= 0:
+                break
+        continue
+    out.append(lines[i])
+    i += 1
+with open(path, 'w') as f:
+    f.writelines(out)
+PYEOF
+    fi
+    cat <<EOF >> "$rtmp"
+
+// Reverse zone for ${o1}.${o2}.${o3}.0/24 - added by dns-setup.sh
+zone "${reverse_zone}" {
+    type master;
+    file "${reverse_file}";
+    allow-update { none; };
+};
+EOF
+    if ! atomic_install "$rtmp" "$NAMED_LOCAL_FILE"; then
+        txn_abort_quiet
+        return 1
+    fi
+    log_success "Registered reverse zone '${reverse_zone}' in ${NAMED_LOCAL_FILE}."
+
+    # --- Build reverse zone DB (atomically). Seed PTRs from the forward
+    # zone file when it exists (best effort), else start with just NS.
+    local fwd_file=""
+    fwd_file="$(zone_file_for "$fwd_zone" 2>/dev/null || true)"
+    [ -f "$fwd_file" ] || fwd_file="${ZONES_DB_DIR}/db.${fwd_zone}"
+    backup_file "$reverse_file"
+    local rev_tmp=""
+    make_tmp_for "$reverse_file" rev_tmp || { txn_abort_quiet; return 1; }
+    local rev_serial=""
+    rev_serial="$(new_zone_serial)"
+    {
+        echo "\$TTL    604800"
+        echo "@       IN      SOA     ${ns_fqdn} ${admin_email_soa}. ("
+        echo "                         ${rev_serial}     ; Serial"
+        echo "                         3600          ; Refresh"
+        echo "                         900           ; Retry"
+        echo "                         604800        ; Expire"
+        echo "                         86400 )       ; Negative Cache TTL"
+        echo ";"
+        echo "@       IN      NS      ${ns_fqdn}"
+        if [ -f "$fwd_file" ]; then
+            # Seed PTRs for A records whose IP falls in this /24.
+            while IFS=$'\t' read -r _rt _rn _rv; do
+                [ "$_rt" = "A" ] || continue
+                [ -n "$_rn" ] && [ -n "$_rv" ] || continue
+                case "$_rn" in @) continue ;; esac
+                is_valid_ipv4 "$_rv" || continue
+                local _a="" _b="" _c="" _d=""
+                IFS='.' read -r _a _b _c _d <<< "$_rv"
+                if [ "$_a" = "$o1" ] && [ "$_b" = "$o2" ] && [ "$_c" = "$o3" ]; then
+                    echo "${_d}    IN      PTR     ${_rn}.${fwd_zone}."
+                fi
+            done <<< "$(_zone_records_from_file "$fwd_file")"
+        fi
+    } > "$rev_tmp"
+
+    if command -v named-checkzone &> /dev/null; then
+        local rev_check_out=""
+        if rev_check_out="$(named-checkzone "$reverse_zone" "$rev_tmp" 2>&1)"; then
+            log_success "Reverse zone file syntax OK."
+        else
+            log_error "Reverse zone syntax check failed; live reverse file unchanged:"
+            echo "$rev_check_out" | sed 's/^/    /'
+            txn_abort_quiet
+            return 1
+        fi
+    fi
+    if ! atomic_install "$rev_tmp" "$reverse_file"; then
+        txn_abort_quiet
+        return 1
+    fi
+    fixup_zone_file "$reverse_file"
+    log_success "Created reverse zone file ${reverse_file}."
+
+    # --- Validate & reload ---
+    log_info "Validating BIND9 configuration with named-checkconf..."
+    if command -v named-checkconf &> /dev/null; then
+        if ! named-checkconf; then
+            log_error "BIND9 configuration validation failed! Check ${NAMED_LOCAL_FILE} and ${reverse_file} manually."
+            txn_abort_quiet
+            return 1
+        fi
+        log_success "Configuration syntax verified successfully."
+    fi
+    log_info "Reloading ${BIND_SERVICE}..."
+    systemctl reload "$BIND_SERVICE" 2>/dev/null || systemctl restart "$BIND_SERVICE" 2>/dev/null || true
+    if systemctl is-active --quiet "$BIND_SERVICE"; then
+        log_success "Reverse zone '${reverse_zone}' is now active on BIND9 (${BIND_SERVICE})."
+        offer_open_firewall_port53
+        txn_commit
+        return 0
+    fi
+    log_error "BIND9 failed to reload/restart. Run 'journalctl -u ${BIND_SERVICE} -n 30' for details."
+    txn_abort_quiet
+    return 1
+}
 
 print_usage() {
     echo "Usage: $0 [OPTION] [--log[=PATH]]"
@@ -2081,6 +2991,8 @@ print_usage() {
     echo "Options:"
     echo "  --internet-resolve   Configure Internet Resolve-Only forwarder"
     echo "  --local-zone         Configure Local LAN DNS Zone (BIND9)"
+    echo "  --manage-zones       List/add/remove records in existing zones (+PTR sync)"
+    echo "  --reverse-zone       Create a standalone reverse (PTR) zone"
     echo "  --status             View DNS services status & port 53 listeners"
     echo "  --config             Show current configuration already made"
     echo "  --test               Test local DNS resolution"
@@ -2143,7 +3055,7 @@ main() {
 
     # Reject unknown flags instead of silently falling into the menu.
     case "$arg" in
-        ""|--internet-resolve|--local-zone|--status|--config|--test|--rollback)
+        ""|--internet-resolve|--local-zone|--manage-zones|--reverse-zone|--status|--config|--test|--rollback)
             ;;
         -*)
             log_error "Unknown option: ${arg}"
@@ -2191,6 +3103,16 @@ main() {
             setup_local_zone_bind9
             exit 0
             ;;
+        --manage-zones)
+            print_banner
+            manage_zones_bind9
+            exit 0
+            ;;
+        --reverse-zone)
+            print_banner
+            setup_reverse_zone_bind9
+            exit 0
+            ;;
     esac
 
     # Interactive Menu Loop
@@ -2209,43 +3131,62 @@ main() {
         echo "    8) Show DNSMASQ Status"
         echo "    9) Setup Local LAN Zone (BIND9)"
         echo "    10) Show Current Configuration"
+        echo "    11) Manage Existing Zones (records / PTR sync)"
+        echo "    12) Create Reverse Zone (PTR)"
         echo "    0) Exit / Cancel"
         print_separator
 
-        read -p "  Choose an option [0-10, or 'c' to exit]: " option
+        # EOF (piped input exhausted / Ctrl-D) exits cleanly instead of
+        # tripping set -e on the failed read.
+        if ! read -p "  Choose an option [0-12, or 'c' to exit]: " option; then
+            echo ""
+            log_info "Exiting DNS Setup Tool. Goodbye!"
+            exit 0
+        fi
 
+        # Every action is guarded with || true: under set -e, a bare
+        # failing call (return 1) would terminate the script and drop
+        # the user back to the shell instead of returning to this menu.
+        # The functions already log their own errors; the menu must
+        # always continue to the "Press Enter" prompt below.
         case "$option" in
             1)
                 print_separator
-                install_dnsmasq
+                install_dnsmasq || true
                 ;;
             2)
                 print_separator
-                install_bind9
+                install_bind9 || true
                 ;;
             3)
-                configure_internet_resolve_mode
+                configure_internet_resolve_mode || true
                 ;;
             4)
-                test_dns_resolution
+                test_dns_resolution || true
                 ;;
             5)
-                show_status_config basic
+                show_status_config basic || true
                 ;;
             6)
-                rollback_config
+                rollback_config || true
                 ;;
             7)
-                bind9_status
+                bind9_status || true
                 ;;
             8)
-                dnsmasq_status
+                dnsmasq_status || true
                 ;;
             9)
-                setup_local_zone_bind9
+                setup_local_zone_bind9 || true
                 ;;
             10)
-                show_status_config full
+                show_status_config full || true
+                ;;
+            11)
+                manage_zones_bind9 || true
+                ;;
+            12)
+                setup_reverse_zone_bind9 || true
                 ;;
             0|c|C|cancel|CANCEL|q|Q|quit|QUIT|exit|EXIT)
                 echo ""
@@ -2258,7 +3199,11 @@ main() {
         esac
 
         echo ""
-        read -p "  Press [Enter] to continue (or 'c' to exit)..." cont_choice
+        if ! read -p "  Press [Enter] to continue (or 'c' to exit)..." cont_choice; then
+            echo ""
+            log_info "Exiting DNS Setup Tool. Goodbye!"
+            exit 0
+        fi
         if is_cancel "$cont_choice"; then
             echo ""
             log_info "Exiting DNS Setup Tool. Goodbye!"
