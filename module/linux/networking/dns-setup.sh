@@ -707,6 +707,75 @@ append_include_atomic() {
     atomic_install "$tmp" "$master"
 }
 
+# preserve_rhel_named_conf ORIG_MASTER TMP_CONF
+#   RHEL-family only. The internet-resolve flow regenerates the master
+#   /etc/named.conf from a managed template, which historically dropped
+#   distro/admin content such as `include "/etc/named.root.key";`, the
+#   managed-keys-directory / secroots-file / recursing-file directives and
+#   any extra drop-in includes. This helper carries that content from the
+#   ORIG_MASTER into the generated TMP_CONF before validation/install:
+#     * extra top-level include lines are appended (deduped against includes
+#       the template already emits, e.g. rfc1912.zones / named.conf.local);
+#     * a small allowlist of version-appropriate distro path/key option
+#       statements found in the original options {} block is injected at the
+#       __DNS_SETUP_PRESERVED_OPTIONS__ marker.
+#   Best-effort and NON-fatal: any problem is logged and the plain generated
+#   template is left in place (the marker is itself a valid BIND comment), so
+#   the caller's validate -> atomic-install flow is never broken here.
+preserve_rhel_named_conf() {
+    local orig_master="$1" tmp_conf="$2"
+    [ -n "$orig_master" ] && [ -n "$tmp_conf" ] || return 0
+    [ -f "$orig_master" ] && [ -f "$tmp_conf" ] || return 0
+
+    # 1) Preserve additional top-level include lines (notably the distro
+    #    root.key include and any admin drop-in files). Skip includes the
+    #    generated config already references to avoid duplicate declarations.
+    local inc_line="" inc_path=""
+    while IFS= read -r inc_line; do
+        [ -n "$inc_line" ] || continue
+        inc_path="$(printf '%s' "$inc_line" | sed -E 's/.*include[[:space:]]+"([^"]+)".*/\1/' 2>/dev/null)" || inc_path=""
+        [ -n "$inc_path" ] || continue
+        if grep -qF "include \"${inc_path}\"" "$tmp_conf" 2>/dev/null; then
+            continue
+        fi
+        printf '\n%s\n' "$inc_line" >> "$tmp_conf" 2>/dev/null || true
+        log_info "Preserved existing include from $(basename "$orig_master"): ${inc_path}"
+    done < <(grep -E '^[[:space:]]*include[[:space:]]+"[^"]+"[[:space:]]*;' "$orig_master" 2>/dev/null || true)
+
+    # 2) Preserve distro key/path option statements the managed template does
+    #    not reproduce. Taken from the live original so only directives valid
+    #    on this BIND version are carried (e.g. secroots-file is absent on older
+    #    releases). These are scalar single-line options, not nested blocks.
+    local preserved_opts="" opt_line="" opt_kw=""
+    while IFS= read -r opt_line; do
+        [ -n "$opt_line" ] || continue
+        opt_kw="$(printf '%s' "$opt_line" | awk '{print $1}' 2>/dev/null)" || opt_kw=""
+        [ -n "$opt_kw" ] || continue
+        if grep -qE "^[[:space:]]*${opt_kw}([[:space:]]|;|$)" "$tmp_conf" 2>/dev/null; then
+            continue
+        fi
+        preserved_opts+="    $(printf '%s' "$opt_line" | sed 's/^[[:space:]]*//' 2>/dev/null)"$'\n'
+    done < <(grep -E '^[[:space:]]*(managed-keys-directory|secroots-file|recursing-file|bindkeys-file|key-directory)[[:space:]]' "$orig_master" 2>/dev/null || true)
+
+    # Inject preserved options at the marker (a valid BIND comment if empty).
+    # Pass via ENVIRON so multi-line content is not escape-processed by awk -v.
+    local tmp_out="${tmp_conf}.preserve"
+    if DNS_SETUP_PRESERVED_OPTS="$preserved_opts" awk '
+        index($0, "__DNS_SETUP_PRESERVED_OPTIONS__") > 0 {
+            printf "%s", ENVIRON["DNS_SETUP_PRESERVED_OPTS"]
+            next
+        }
+        { print }
+    ' "$tmp_conf" > "$tmp_out" 2>/dev/null; then
+        mv -f "$tmp_out" "$tmp_conf" 2>/dev/null || { rm -f "$tmp_out" 2>/dev/null || true; }
+    else
+        rm -f "$tmp_out" 2>/dev/null || true
+        log_warn "Could not inject preserved distro options into $(basename "$tmp_conf"); continuing with generated config."
+    fi
+
+    return 0
+}
+
 # --- Firewall detection ----------------------------------------------------------
 # Detect (never install) the host firewall so setups can warn/offer to open
 # port 53. Detection only checks for tools + running services; it changes
@@ -1000,6 +1069,10 @@ setup_internet_resolve_bind9() {
     fi
 
     local acl_block=""
+    # Multi-line BIND `rate-limit { ... };` options block, set ONLY when the
+    # admin opts into RRL on the open-resolver path; empty for every other ACL
+    # choice so generated configs are unchanged.
+    local rrl_options_block=""
     case "$acl_choice" in
         2)
             log_warn "WARNING: 'any' creates an OPEN recursive resolver."
@@ -1014,6 +1087,25 @@ setup_internet_resolve_bind9() {
                 return 1
             fi
             acl_block="any;"
+
+            # Optional Response Rate Limiting for the open/internet-facing
+            # resolver to blunt DNS amplification (RRL is a BIND options block).
+            local rrl_ans=""
+            if ! prompt_yes_no "  Enable Response Rate Limiting (RRL) to reduce amplification attacks? [Y/n/c]: " rrl_ans "yes"; then
+                log_warn "Configuration cancelled by user. No changes made."
+                return 1
+            fi
+            if [ "$rrl_ans" = "y" ]; then
+                rrl_options_block='    rate-limit {
+        responses-per-second 5;
+        window 5;
+        slip 2;
+    };'
+                log_success "Response Rate Limiting (RRL) will be enabled for this open resolver."
+            else
+                rrl_options_block=""
+                log_warn "RRL skipped. Open resolver remains unthrottled (higher amplification risk)."
+            fi
             ;;
         3)
             acl_block="127.0.0.1; ::1;"
@@ -1072,6 +1164,7 @@ $(echo -e "$forwarders_text")    };
 
     dnssec-validation auto;
     auth-nxdomain no;
+$rrl_options_block
 };
 EOF
     else
@@ -1105,6 +1198,8 @@ $(echo -e "$forwarders_text")    };
     allow-transfer { none; };
 
     dnssec-validation auto;
+$rrl_options_block
+/* __DNS_SETUP_PRESERVED_OPTIONS__ */
 };
 
 include "/etc/named.rfc1912.zones";
@@ -1117,6 +1212,12 @@ EOF
             grep -q "include.*\"${NAMED_LOCAL_FILE}\"" "$bind_tmp" 2>/dev/null || \
                 printf '\ninclude "%s";\n' "$NAMED_LOCAL_FILE" >> "$bind_tmp"
         fi
+
+        # Preserve distro/admin content from the live master that the managed
+        # template does not reproduce (root.key include, managed-keys-directory,
+        # secroots/recursing paths, extra drop-in includes). Best-effort and
+        # non-fatal; named-checkconf validation + atomic-install still run.
+        preserve_rhel_named_conf "$BIND_OPTIONS_FILE" "$bind_tmp" || true
     fi
 
     # Validate the TEMP config before it goes live; on failure the live
