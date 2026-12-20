@@ -6,6 +6,11 @@
 #           Cancel at any prompt, Automatic Screen Clearing, Append/Replace
 # ==============================================================================
 
+# Reminder: This script are still in development and some feature maybe not included or build yet
+
+# Model that help building this script: GPT-6 Luna, DeepSeek V4.1 Flash, SubQ Savant 1.4, Crux Alpha Stealth Model, Beam 1.0 Contributor
+
+
 # ----------------------------- UI Colors & Formatting -------------------------
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -16,13 +21,14 @@ BOLD='\033[1m'
 DIM='\033[2m'
 RESET='\033[0m'
 
-DHCPD_CONF="/etc/dhcp/dhcpd.conf"
+DHCPD_CONF_OVERRIDE="${DHCPD_CONF_OVERRIDE:-${DHCPD_CONF:-}}"
+DHCPD_CONF="${DHCPD_CONF_OVERRIDE:-/etc/dhcp/dhcpd.conf}"
 
 # ----------------------------- Helper Functions -------------------------------
 
 print_banner() {
     echo -e "${CYAN}${BOLD}╔═══════════════════════════════════════════════════════════════════╗${RESET}"
-    echo -e "${CYAN}${BOLD}║              DHCP SERVER INTERACTIVE SETUP TOOL                  ║${RESET}"
+    echo -e "${CYAN}${BOLD}║              DHCP SERVER INTERACTIVE SETUP TOOL                   ║${RESET}"
     echo -e "${CYAN}${BOLD}╚═══════════════════════════════════════════════════════════════════╝${RESET}"
     echo ""
 }
@@ -38,52 +44,326 @@ log_error()   { echo -e "  ${RED}${BOLD}[ERROR]${RESET}   $1"; }
 
 # Check if input indicates user wants to cancel
 is_cancel() {
-    local val="$1"
-    [[ "$val" =~ ^(c|cancel|C|CANCEL|q|quit|Q|QUIT|exit|EXIT)$ ]]
+    local val="${1,,}"
+    [[ "$val" =~ ^(c|cancel|q|quit|exit)$ ]]
 }
 
 # --- BUG FIX helpers: IPv4 validation & correct broadcast computation ---------
 
 # Returns 0 if $1 is a syntactically valid IPv4 address (0-255 per octet)
 is_valid_ipv4() {
-    local ip="$1"
-    [[ "$ip" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
-    local o
-    for o in "${BASH_REMATCH[@]:1}"; do
-        (( o <= 255 )) || return 1
+    local ip="$1" octet
+    [[ "$ip" =~ ^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]] || return 1
+    for octet in "${BASH_REMATCH[@]:1}"; do
+        (( 10#$octet <= 255 )) || return 1
     done
     return 0
 }
 
-# Returns 0 if $1 is a valid netmask (contiguous bits)
-is_valid_netmask() {
-    is_valid_ipv4 "$1" || return 1
-    # BUG FIX: quoted "$1" never word-splits into octets; use read -ra with IFS=.
+ipv4_to_int() {
     local -a oct
     IFS=. read -ra oct <<< "$1"
-    local mask=0 i
-    for ((i=0; i<4; i++)); do
-        mask=$(( (mask << 8) | oct[i] ))
-    done
-    # A valid netmask inverted+1 must be a power of two
-    local inv=$(( (~mask) & 0xFFFFFFFF ))
-    (( inv > 0 )) || return 0   # /32 edge case
-    return $(( (inv & (inv + 1)) == 0 ? 0 : 1 ))
+    (( ${#oct[@]} == 4 )) || return 1
+    printf '%u\n' "$(( (10#${oct[0]} << 24) | (10#${oct[1]} << 16) | (10#${oct[2]} << 8) | 10#${oct[3]} ))"
 }
 
-# Computes broadcast address from network + netmask (BUG FIX: was hardcoded .255)
+int_to_ipv4() {
+    local value="$1"
+    printf '%d.%d.%d.%d\n' \
+        "$(( (value >> 24) & 255 ))" "$(( (value >> 16) & 255 ))" \
+        "$(( (value >> 8) & 255 ))" "$(( value & 255 ))"
+}
+
+# Returns 0 if $1 is a usable contiguous DHCP netmask (/1 through /30).
+is_valid_netmask() {
+    is_valid_ipv4 "$1" || return 1
+    local mask prefix=0 bit_seen_zero=0 i
+    mask=$(ipv4_to_int "$1") || return 1
+    for ((i=31; i>=0; i--)); do
+        if (( (mask >> i) & 1 )); then
+            (( bit_seen_zero == 0 )) || return 1
+            prefix=$((prefix + 1))
+        else
+            bit_seen_zero=1
+        fi
+    done
+    (( prefix >= 1 && prefix <= 30 ))
+}
+
+# Computes broadcast address from an aligned network + netmask.
 compute_broadcast() {
-    local net="$1" msk="$2"
-    # BUG FIX: quoted assignments never word-split; read -ra actually splits.
-    local -a noct moct
-    IFS=. read -ra noct <<< "$net"
-    IFS=. read -ra moct <<< "$msk"
-    (( ${#noct[@]} == 4 && ${#moct[@]} == 4 )) || { echo ""; return 1; }
-    local mask=0 addr=0 i bcast_int
-    for ((i=0; i<4; i++)); do mask=$(( (mask << 8) | moct[i] )); done
-    for ((i=0; i<4; i++)); do addr=$(( (addr << 8) | noct[i] )); done
-    bcast_int=$(( addr | (~mask & 0xFFFFFFFF) ))
-    echo "$(( (bcast_int >> 24) & 255 )).$(( (bcast_int >> 16) & 255 )).$(( (bcast_int >> 8) & 255 )).$(( bcast_int & 255 ))"
+    local net="$1" msk="$2" net_int mask_int bcast_int
+    is_valid_ipv4 "$net" && is_valid_ipv4 "$msk" || { echo ""; return 1; }
+    net_int=$(ipv4_to_int "$net") || { echo ""; return 1; }
+    mask_int=$(ipv4_to_int "$msk") || { echo ""; return 1; }
+    bcast_int=$(( net_int | (~mask_int & 0xFFFFFFFF) ))
+    int_to_ipv4 "$bcast_int"
+}
+
+subnet_network_valid() {
+    local network mask network_int mask_int
+    network="$1"; mask="$2"
+    is_valid_ipv4 "$network" && is_valid_netmask "$mask" || return 1
+    network_int=$(ipv4_to_int "$network") || return 1
+    mask_int=$(ipv4_to_int "$mask") || return 1
+    (( (network_int & mask_int) == network_int ))
+}
+
+validate_subnet_pool() {
+    local network="$1" mask="$2" start="$3" end="$4"
+    local network_int mask_int broadcast_int start_int end_int
+    subnet_network_valid "$network" "$mask" || return 1
+    is_valid_ipv4 "$start" && is_valid_ipv4 "$end" || return 1
+    network_int=$(ipv4_to_int "$network") || return 1
+    mask_int=$(ipv4_to_int "$mask") || return 1
+    start_int=$(ipv4_to_int "$start") || return 1
+    end_int=$(ipv4_to_int "$end") || return 1
+    broadcast_int=$(( network_int | (~mask_int & 0xFFFFFFFF) ))
+    (( start_int > network_int && end_int < broadcast_int && start_int <= end_int ))
+}
+
+validate_subnet_gateway() {
+    local network="$1" mask="$2" start="$3" end="$4" gateway="$5"
+    local network_int mask_int broadcast_int start_int end_int gateway_int
+    validate_subnet_pool "$network" "$mask" "$start" "$end" || return 1
+    is_valid_ipv4 "$gateway" || return 1
+    network_int=$(ipv4_to_int "$network") || return 1
+    mask_int=$(ipv4_to_int "$mask") || return 1
+    start_int=$(ipv4_to_int "$start") || return 1
+    end_int=$(ipv4_to_int "$end") || return 1
+    gateway_int=$(ipv4_to_int "$gateway") || return 1
+    broadcast_int=$(( network_int | (~mask_int & 0xFFFFFFFF) ))
+    (( (gateway_int & mask_int) == network_int && gateway_int > network_int && gateway_int < broadcast_int )) || return 1
+    (( gateway_int < start_int || gateway_int > end_int ))
+}
+
+default_subnet_values() {
+    local network="$1" mask="$2" network_int mask_int broadcast_int first last start end gateway
+    subnet_network_valid "$network" "$mask" || return 1
+    network_int=$(ipv4_to_int "$network") || return 1
+    mask_int=$(ipv4_to_int "$mask") || return 1
+    broadcast_int=$(( network_int | (~mask_int & 0xFFFFFFFF) ))
+    first=$((network_int + 1)); last=$((broadcast_int - 1))
+    gateway=$first
+    start=$((network_int + 100)); end=$((network_int + 200))
+    (( start > gateway )) || start=$((gateway + 1))
+    (( end <= last )) || end=$last
+    if (( start > end )); then start=$last; end=$last; fi
+    printf '%s|%s|%s\n' "$(int_to_ipv4 "$start")" "$(int_to_ipv4 "$end")" "$(int_to_ipv4 "$gateway")"
+}
+
+is_valid_lease_time() {
+    [[ "$1" =~ ^[1-9][0-9]{0,9}$ ]]
+}
+
+is_valid_domain() {
+    local domain="$1" label
+    [[ ${#domain} -le 253 && "$domain" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || return 1
+    [[ "$domain" != *..* ]] || return 1
+    local -a labels
+    IFS=. read -ra labels <<< "$domain"
+    for label in "${labels[@]}"; do
+        [[ ${#label} -le 63 && "$label" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$ ]] || return 1
+    done
+}
+
+is_valid_interface_name() {
+    [[ "$1" =~ ^[A-Za-z0-9_.:-]+$ ]]
+}
+
+is_valid_interface() {
+    local iface="$1"
+    is_valid_interface_name "$iface" && [ -e "/sys/class/net/$iface" ]
+}
+
+has_required_directive() {
+    local directive="$1" config_file="$2" pattern
+    case "$directive" in
+        authoritative) pattern='^[[:space:]]*authoritative[[:space:]]*;' ;;
+        subnet) pattern='^[[:space:]]*subnet[[:space:]]+[0-9.]+[[:space:]]+netmask[[:space:]]+[0-9.]+' ;;
+        default-lease-time|max-lease-time) pattern="^[[:space:]]*${directive}[[:space:]]+[0-9]+[[:space:]]*;" ;;
+        *) return 2 ;;
+    esac
+    grep -qE "$pattern" "$config_file" 2>/dev/null
+}
+
+make_candidate_file() {
+    local target="$1" result_var="$2" dir tmp
+    dir=$(dirname "$target")
+    mkdir -p "$dir" || return 1
+    tmp=$(mktemp "${dir}/.dhcp-setup.XXXXXX") || return 1
+    mutation_register_candidate "$tmp"
+    printf -v "$result_var" '%s' "$tmp"
+}
+
+install_candidate_file() {
+    local candidate="$1" target="$2"
+    if [ -f "$target" ]; then
+        chmod --reference="$target" "$candidate" 2>/dev/null || chmod 644 "$candidate" || return 1
+        chown --reference="$target" "$candidate" 2>/dev/null || true
+    else
+        chmod 644 "$candidate" || return 1
+    fi
+    mv -f "$candidate" "$target" || return 1
+    mutation_unregister_candidate "$candidate"
+    mutation_mark_changed "$target" || true
+    return 0
+}
+
+create_backup_file() {
+    local source="$1" backup="$2" dir tmp
+    dir=$(dirname "$backup")
+    tmp=$(mktemp "${dir}/.dhcp-setup-backup.XXXXXX") || return 1
+    mutation_register_candidate "$tmp"
+    if ! cp -p "$source" "$tmp" || ! mv -f "$tmp" "$backup"; then
+        rm -f "$tmp"
+        mutation_unregister_candidate "$tmp"
+        return 1
+    fi
+    mutation_unregister_candidate "$tmp"
+}
+
+restore_config_file() {
+    local target="$1" backup="$2" existed="$3" restore_tmp
+    if [[ "$existed" == 1 ]]; then
+        make_candidate_file "$target" restore_tmp || return 1
+        cp -p "$backup" "$restore_tmp" || { rm -f "$restore_tmp"; return 1; }
+        install_candidate_file "$restore_tmp" "$target" || { rm -f "$restore_tmp"; return 1; }
+    else
+        rm -f "$target"
+    fi
+}
+
+MUTATION_LOCK_PATH="${DHCP_SETUP_LOCK_PATH:-/run/lock/dhcp-setup.lock}"
+MUTATION_LOCK_FD=""
+MUTATION_ACTIVE=0
+MUTATION_CANDIDATES=()
+MUTATION_TARGETS=()
+MUTATION_BACKUPS=()
+MUTATION_EXISTED=()
+MUTATION_CHANGED=()
+MUTATION_OLD_INT=""
+MUTATION_OLD_TERM=""
+
+mutation_register_candidate() {
+    [ "$MUTATION_ACTIVE" -eq 1 ] && MUTATION_CANDIDATES+=("$1")
+}
+
+mutation_unregister_candidate() {
+    local candidate="$1" kept=()
+    for candidate_path in "${MUTATION_CANDIDATES[@]}"; do
+        [ "$candidate_path" == "$candidate" ] || kept+=("$candidate_path")
+    done
+    MUTATION_CANDIDATES=("${kept[@]}")
+}
+
+mutation_register_snapshot() {
+    local target="$1" backup="$2" existed="$3" index
+    for index in "${!MUTATION_TARGETS[@]}"; do
+        [ "${MUTATION_TARGETS[$index]}" == "$target" ] && return 0
+    done
+    MUTATION_TARGETS+=("$target")
+    MUTATION_BACKUPS+=("$backup")
+    MUTATION_EXISTED+=("$existed")
+    MUTATION_CHANGED+=(0)
+}
+
+mutation_mark_changed() {
+    local target="$1" index
+    for index in "${!MUTATION_TARGETS[@]}"; do
+        if [ "${MUTATION_TARGETS[$index]}" == "$target" ]; then
+            MUTATION_CHANGED[$index]=1
+            return 0
+        fi
+    done
+    return 1
+}
+
+mutation_forget_changed() {
+    local target="$1" index
+    for index in "${!MUTATION_TARGETS[@]}"; do
+        [ "${MUTATION_TARGETS[$index]}" == "$target" ] && MUTATION_CHANGED[$index]=0
+    done
+}
+
+mutation_restore_changed() {
+    local index failed=0
+    for index in "${!MUTATION_TARGETS[@]}"; do
+        if [ "${MUTATION_CHANGED[$index]}" -eq 1 ]; then
+            if [ "${MUTATION_EXISTED[$index]}" -eq 1 ] && [ ! -f "${MUTATION_BACKUPS[$index]}" ]; then
+                log_error "Recovery snapshot for ${MUTATION_TARGETS[$index]} is missing."
+                failed=1
+                continue
+            fi
+            restore_config_file "${MUTATION_TARGETS[$index]}" "${MUTATION_BACKUPS[$index]}" "${MUTATION_EXISTED[$index]}" || {
+                log_error "Could not recover ${MUTATION_TARGETS[$index]} from ${MUTATION_BACKUPS[$index]:-(previously absent)}."
+                failed=1
+            }
+            [ "$failed" -eq 1 ] || MUTATION_CHANGED[$index]=0
+        fi
+    done
+    return "$failed"
+}
+
+mutation_cleanup_candidates() {
+    local candidate
+    for candidate in "${MUTATION_CANDIDATES[@]}"; do
+        [ -n "$candidate" ] && rm -f "$candidate" "${candidate}.new"
+    done
+    MUTATION_CANDIDATES=()
+}
+
+mutation_restore_traps() {
+    if [ -n "$MUTATION_OLD_INT" ]; then eval "$MUTATION_OLD_INT"; else trap - INT; fi
+    if [ -n "$MUTATION_OLD_TERM" ]; then eval "$MUTATION_OLD_TERM"; else trap - TERM; fi
+}
+
+mutation_signal() {
+    local signal="$1" status=130
+    [ "$signal" == TERM ] && status=143
+    log_warn "Received SIG${signal}; recovering the active DHCP setup operation."
+    mutation_restore_changed || true
+    mutation_cleanup_candidates
+    mutation_restore_traps
+    if [ -n "$MUTATION_LOCK_FD" ]; then
+        flock -u "$MUTATION_LOCK_FD" 2>/dev/null || true
+        eval "exec ${MUTATION_LOCK_FD}>&-"
+    fi
+    exit "$status"
+}
+
+with_mutation_lock() {
+    local action_rc=0 cleanup_rc=0
+    mkdir -p "$(dirname "$MUTATION_LOCK_PATH")" || { log_error "Could not create mutation lock directory."; return 1; }
+    exec {MUTATION_LOCK_FD}>"$MUTATION_LOCK_PATH" || { log_error "Could not open DHCP mutation lock."; return 1; }
+    if ! flock -n "$MUTATION_LOCK_FD"; then
+        eval "exec ${MUTATION_LOCK_FD}>&-"
+        MUTATION_LOCK_FD=""
+        log_error "Another DHCP configuration or rollback operation is already running."
+        return 1
+    fi
+
+    MUTATION_ACTIVE=1
+    MUTATION_CANDIDATES=()
+    MUTATION_TARGETS=()
+    MUTATION_BACKUPS=()
+    MUTATION_EXISTED=()
+    MUTATION_CHANGED=()
+    MUTATION_OLD_INT=$(trap -p INT)
+    MUTATION_OLD_TERM=$(trap -p TERM)
+    trap 'mutation_signal INT' INT
+    trap 'mutation_signal TERM' TERM
+
+    "$@" || action_rc=$?
+    if [ "$action_rc" -ne 0 ]; then mutation_restore_changed || cleanup_rc=1; fi
+    mutation_cleanup_candidates
+    mutation_restore_traps
+    MUTATION_ACTIVE=0
+    flock -u "$MUTATION_LOCK_FD" 2>/dev/null || cleanup_rc=1
+    eval "exec ${MUTATION_LOCK_FD}>&-"
+    MUTATION_LOCK_FD=""
+    (( cleanup_rc == 0 )) || return 1
+    return "$action_rc"
 }
 
 # Pause and clear screen before returning to main menu
@@ -106,19 +386,53 @@ check_root() {
 
 PKG_MGR=""
 DISTRO_NAME="Unknown"
+DISTRO_FAMILY=""
 DHCP_PKG=""
 DHCP_SERVICE=""
 IFACE_CONFIG_FILE=""
 IFACE_VAR=""
 
-detect_package_manager() {
-    echo -e "${BLUE}${BOLD}  Detecting System Distribution & Package Manager...${RESET}"
+resolve_distro_family() {
+    local os_id="${1,,}" os_like="${2,,}"
+    case " ${os_id} " in
+        *" debian "*|*" ubuntu "*|*" raspbian "*|*" linuxmint "*|*" kali "*)
+            printf 'debian\n'
+            ;;
+        *" rhel "*|*" rocky "*|*" almalinux "*|*" centos "*|*" ol "*|*" fedora "*)
+            printf 'redhat\n'
+            ;;
+        *)
+            case " ${os_like} " in
+                *" debian "*|*" ubuntu "*) printf 'debian\n' ;;
+                *" rhel "*|*" fedora "*) printf 'redhat\n' ;;
+                *) return 1 ;;
+            esac
+            ;;
+    esac
+}
 
-    if [ -f /etc/os-release ]; then
-        . /etc/os-release
-        DISTRO_NAME="${PRETTY_NAME:-$NAME}"
-    fi
+select_package_manager_for_family() {
+    case "$1" in
+        debian)
+            command -v apt >/dev/null 2>&1 || return 1
+            PKG_MGR="apt"
+            ;;
+        redhat)
+            if command -v dnf >/dev/null 2>&1; then
+                PKG_MGR="dnf"
+            elif command -v yum >/dev/null 2>&1; then
+                PKG_MGR="yum"
+            else
+                return 1
+            fi
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
 
+select_package_manager_fallback() {
     if command -v apt >/dev/null 2>&1; then
         PKG_MGR="apt"
     elif command -v dnf >/dev/null 2>&1; then
@@ -130,12 +444,26 @@ detect_package_manager() {
     elif command -v zypper >/dev/null 2>&1; then
         PKG_MGR="zypper"
     else
-        log_error "No supported package manager found (apt, dnf, yum, pacman, zypper)."
-        exit 1
+        return 1
     fi
+}
 
-    # Map distro-specific DHCP settings
-    case "$PKG_MGR" in
+select_dhcpd_conf_path() {
+    local package_manager="$1" distro_family="${2:-}"
+    if [ -n "$DHCPD_CONF_OVERRIDE" ]; then
+        DHCPD_CONF="$DHCPD_CONF_OVERRIDE"
+    elif [[ "$distro_family" == "redhat" ]]; then
+        DHCPD_CONF="/etc/dhcp/dhcpd.conf"
+    elif [[ "$package_manager" == "pacman" || "$package_manager" == "zypper" ]]; then
+        DHCPD_CONF="/etc/dhcpd.conf"
+    else
+        DHCPD_CONF="/etc/dhcp/dhcpd.conf"
+    fi
+}
+
+map_dhcp_platform() {
+    local package_manager="$1" distro_family="$2"
+    case "$package_manager" in
         apt)
             DHCP_PKG="isc-dhcp-server"
             DHCP_SERVICE="isc-dhcp-server"
@@ -160,7 +488,48 @@ detect_package_manager() {
             IFACE_CONFIG_FILE="/etc/sysconfig/dhcpd"
             IFACE_VAR="DHCPD_INTERFACE"
             ;;
+        *)
+            return 1
+            ;;
     esac
+    select_dhcpd_conf_path "$package_manager" "$distro_family"
+}
+
+detect_package_manager() {
+    echo -e "${BLUE}${BOLD}  Detecting System Distribution & Package Manager...${RESET}"
+
+    local os_id="" os_like="" os_name=""
+    if [ -r /etc/os-release ]; then
+        . /etc/os-release
+        os_id="${ID:-}"
+        os_like="${ID_LIKE:-}"
+        os_name="${PRETTY_NAME:-${NAME:-}}"
+        DISTRO_NAME="${os_name:-Unknown}"
+    fi
+
+    if ! DISTRO_FAMILY=$(resolve_distro_family "$os_id" "$os_like"); then
+        DISTRO_FAMILY=""
+    fi
+    if [ -n "$DISTRO_FAMILY" ]; then
+        select_package_manager_for_family "$DISTRO_FAMILY" || {
+            log_error "No supported package manager found for ${DISTRO_FAMILY} family."
+            exit 1
+        }
+    elif ! select_package_manager_fallback; then
+        log_error "No supported package manager found (apt, dnf, yum, pacman, zypper)."
+        exit 1
+    elif [[ "$PKG_MGR" == "dnf" || "$PKG_MGR" == "yum" ]]; then
+        DISTRO_FAMILY="redhat"
+    elif [[ "$PKG_MGR" == "apt" ]]; then
+        DISTRO_FAMILY="debian"
+    fi
+
+    map_dhcp_platform "$PKG_MGR" "$DISTRO_FAMILY" || {
+        log_error "No DHCP platform mapping exists for package manager ${PKG_MGR}."
+        exit 1
+    }
+
+    select_dhcpd_conf_path "$PKG_MGR" "$DISTRO_FAMILY"
 
     log_success "OS Detected:      ${GREEN}${DISTRO_NAME}${RESET}"
     log_success "Package Manager:  ${GREEN}${PKG_MGR}${RESET}"
@@ -224,11 +593,14 @@ detect_interfaces() {
     # Collect non-loopback interfaces
     local ifaces=()
     if command -v ip >/dev/null 2>&1; then
-        mapfile -t ifaces < <(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | grep -v '^lo$')
+        mapfile -t ifaces < <(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | sed 's/@.*$//' | grep -v '^lo$')
     fi
     # Fallback to /sys/class/net
     if [ ${#ifaces[@]} -eq 0 ]; then
-        mapfile -t ifaces < <(ls /sys/class/net 2>/dev/null | grep -v '^lo$')
+        for iface_path in /sys/class/net/*; do
+            [ -e "$iface_path" ] || continue
+            [ "${iface_path##*/}" == "lo" ] || ifaces+=("${iface_path##*/}")
+        done
     fi
 
     if [ ${#ifaces[@]} -eq 0 ]; then
@@ -290,10 +662,13 @@ configure_dhcp() {
 
     local ifaces=()
     if command -v ip >/dev/null 2>&1; then
-        mapfile -t ifaces < <(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | grep -v '^lo$')
+        mapfile -t ifaces < <(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | sed 's/@.*$//' | grep -v '^lo$')
     fi
     if [ ${#ifaces[@]} -eq 0 ]; then
-        mapfile -t ifaces < <(ls /sys/class/net 2>/dev/null | grep -v '^lo$')
+        for iface_path in /sys/class/net/*; do
+            [ -e "$iface_path" ] || continue
+            [ "${iface_path##*/}" == "lo" ] || ifaces+=("${iface_path##*/}")
+        done
     fi
 
     if [ ${#ifaces[@]} -gt 0 ]; then
@@ -322,54 +697,79 @@ configure_dhcp() {
     fi
 
     # ---- MULTI-SELECT (new): resolve numbers and/or names into a list ----
-    local selected_ifaces="" sel_tok resolved
+    local selected_ifaces="" sel_tok resolved valid_selection
     if [ -z "$iface_input" ]; then
         selected_ifaces="${ifaces[0]:-eth0}"
     else
-        # Accept "1", "1 3", "1,2,3" -> normalize commas to spaces
-        for sel_tok in ${iface_input//,/ }; do
-            resolved=""
-            if [[ "$sel_tok" =~ ^[0-9]+$ ]] && [ "$sel_tok" -ge 1 ] 2>/dev/null \
-               && [ "$sel_tok" -le "${#ifaces[@]}" ] 2>/dev/null; then
-                resolved="${ifaces[$((sel_tok-1))]}"
-            else
-                resolved="$sel_tok"
+        while true; do
+            selected_ifaces=""
+            valid_selection=1
+            for sel_tok in ${iface_input//,/ }; do
+                resolved=""
+                if [[ "$sel_tok" =~ ^[0-9]+$ ]]; then
+                    if (( ${#sel_tok} > 3 )) || (( 10#$sel_tok < 1 || 10#$sel_tok > ${#ifaces[@]} )); then
+                        valid_selection=0
+                        break
+                    fi
+                    resolved="${ifaces[$((10#$sel_tok-1))]}"
+                else
+                    resolved="$sel_tok"
+                    is_valid_interface_name "$resolved" && is_valid_interface "$resolved" || { valid_selection=0; break; }
+                fi
+                case " $selected_ifaces " in
+                    *" $resolved "*) ;;
+                    *) selected_ifaces+="${selected_ifaces:+ }$resolved" ;;
+                esac
+            done
+            if (( valid_selection )) && [ -n "$selected_ifaces" ]; then break; fi
+            log_error "Invalid interface selection. Choose detected interface numbers or existing interface names."
+            read -p "  Enter interface(s) to bind [${ifaces[0]:-eth0}] (or 'c' to cancel): " iface_input
+            if is_cancel "$iface_input"; then
+                log_warn "Configuration cancelled by user. No changes were made."
+                return
             fi
-            # de-duplicate while building the space-separated bind list
-            case " $selected_ifaces " in
-                *" $resolved "*) ;;                      # already picked - skip
-                *) selected_ifaces+="${selected_ifaces:+ }$resolved" ;;
-            esac
+            if [ -z "$iface_input" ]; then
+                selected_ifaces="${ifaces[0]:-eth0}"
+                break
+            fi
         done
-        if [ -z "$selected_ifaces" ]; then
-            log_error "No valid interfaces parsed from '$iface_input'."
-            return
-        fi
     fi
+    if ! is_valid_interface "${selected_ifaces%% *}"; then
+        log_error "No valid network interface was selected."
+        return
+    fi
+    for sel_tok in $selected_ifaces; do
+        is_valid_interface "$sel_tok" || { log_error "Unknown network interface: $sel_tok"; return; }
+    done
 
     log_success "Selected interface(s): ${GREEN}${selected_ifaces}${RESET}"
 
     # ------ Subnet & Configuration Mode Detection ------
     local config_mode="replace"
-    if [ -f "$DHCPD_CONF" ] && grep -qE "^[[:space:]]*subnet " "$DHCPD_CONF"; then
+    if [ -s "$DHCPD_CONF" ]; then
         echo -e "\n${YELLOW}${BOLD}  [Attention] Existing Configuration Detected${RESET}"
-        log_info "The file $DHCPD_CONF already contains subnet declarations."
-        read -p "  Do you want to (A)dd a new subnet or (R)eplace the entire config? [A/r/c]: " mode_choice
-        
-        if is_cancel "$mode_choice"; then
-            log_warn "Configuration cancelled by user."
-            return
-        elif [[ "$mode_choice" =~ ^[Rr]$ ]]; then
-            echo -e "\n${RED}${BOLD}  --- SAFETY WARNING ---${RESET}"
-            read -p "  Are you sure you want to OVERWRITE the existing configuration? [y/N]: " overwrite_confirm
-            if [[ ! "$overwrite_confirm" =~ ^[Yy]$ ]]; then
-                log_warn "Configuration cancelled."
+        log_info "The file $DHCPD_CONF contains existing configuration."
+        while true; do
+            read -p "  Do you want to (A)dd a new subnet or (R)eplace the entire config? [A/r/c]: " mode_choice
+            if is_cancel "$mode_choice"; then
+                log_warn "Configuration cancelled by user."
                 return
+            elif [[ -z "$mode_choice" || "$mode_choice" =~ ^[Aa]$ ]]; then
+                config_mode="append"
+                break
+            elif [[ "$mode_choice" =~ ^[Rr]$ ]]; then
+                echo -e "\n${RED}${BOLD}  --- SAFETY WARNING ---${RESET}"
+                read -p "  Are you sure you want to OVERWRITE the existing configuration? [y/N]: " overwrite_confirm
+                if [[ "$overwrite_confirm" =~ ^[Yy]$ ]]; then
+                    config_mode="replace"
+                    break
+                fi
+                log_warn "Replacement cancelled."
+                return
+            else
+                log_error "Choose A to append, R to replace, or c to cancel."
             fi
-            config_mode="replace"
-        else
-            config_mode="append"
-        fi
+        done
     fi
 
     # ------ Step 2: Global Settings ------
@@ -381,21 +781,37 @@ configure_dhcp() {
     if [ "$config_mode" == "replace" ]; then
         echo -e "\n${CYAN}${BOLD}  [Step 2/4] Global DHCP Settings${RESET}"
 
-        read -p "  Domain Name [$global_domain] (or 'c' to cancel): " input
-        if is_cancel "$input"; then return; fi
-        [ -n "$input" ] && global_domain="$input"
+        while true; do
+            read -p "  Domain Name [$global_domain] (or 'c' to cancel): " input
+            if is_cancel "$input"; then return; fi
+            [ -n "$input" ] && global_domain="$input"
+            is_valid_domain "$global_domain" && break
+            log_error "Enter a valid domain name."
+        done
 
-        read -p "  Primary DNS Server [$global_dns] (or 'c' to cancel): " input
-        if is_cancel "$input"; then return; fi
-        [ -n "$input" ] && global_dns="$input"
+        while true; do
+            read -p "  Primary DNS Server [$global_dns] (or 'c' to cancel): " input
+            if is_cancel "$input"; then return; fi
+            [ -n "$input" ] && global_dns="$input"
+            is_valid_ipv4 "$global_dns" && break
+            log_error "Enter a valid IPv4 DNS address."
+        done
 
-        read -p "  Default Lease Time in seconds [$default_lease] (or 'c' to cancel): " input
-        if is_cancel "$input"; then return; fi
-        [ -n "$input" ] && default_lease="$input"
+        while true; do
+            read -p "  Default Lease Time in seconds [$default_lease] (or 'c' to cancel): " input
+            if is_cancel "$input"; then return; fi
+            [ -n "$input" ] && default_lease="$input"
+            is_valid_lease_time "$default_lease" && break
+            log_error "Lease time must be a positive integer (up to 10 digits)."
+        done
 
-        read -p "  Max Lease Time in seconds [$max_lease] (or 'c' to cancel): " input
-        if is_cancel "$input"; then return; fi
-        [ -n "$input" ] && max_lease="$input"
+        while true; do
+            read -p "  Max Lease Time in seconds [$max_lease] (or 'c' to cancel): " input
+            if is_cancel "$input"; then return; fi
+            [ -n "$input" ] && max_lease="$input"
+            if is_valid_lease_time "$max_lease" && (( 10#$max_lease >= 10#$default_lease )); then break; fi
+            log_error "Max lease time must be an integer at least as large as the default lease time."
+        done
 
         log_success "Global settings captured."
     else
@@ -418,6 +834,7 @@ configure_dhcp() {
         local def_start="192.168.$((30 + (subnet_count-1)*10)).100"
         local def_end="192.168.$((30 + (subnet_count-1)*10)).200"
         local def_gw="192.168.$((30 + (subnet_count-1)*10)).1"
+        local defaults
 
         local sub_net sub_mask r_start r_end gw s_dns s_dom
 
@@ -437,6 +854,14 @@ configure_dhcp() {
             if is_valid_netmask "$sub_mask"; then break; fi
             log_error "Invalid netmask: '$sub_mask' (must be contiguous, e.g. 255.255.255.0)."
         done
+
+        if ! subnet_network_valid "$sub_net" "$sub_mask"; then
+            log_error "Subnet address must be aligned to a usable network mask."
+            continue
+        fi
+
+        defaults=$(default_subnet_values "$sub_net" "$sub_mask") || continue
+        IFS='|' read -r def_start def_end def_gw <<< "$defaults"
 
         # BUG FIX #3: refuse a subnet that is already declared in dhcpd.conf
         if [ -f "$DHCPD_CONF" ] && grep -qE "^[[:space:]]*subnet ${sub_net//./\\.} netmask " "$DHCPD_CONF"; then
@@ -459,17 +884,8 @@ configure_dhcp() {
             [ -z "$r_end" ] && r_end="$def_end"
             if ! is_valid_ipv4 "$r_end"; then log_error "Invalid IP."; continue; fi
 
-            # BUG FIX: range must be inside the declared subnet & start < end
-            local rb re nb
-            rb=$(compute_broadcast "$r_start" "$sub_mask"); rb="${rb%.*}"
-            re=$(compute_broadcast "$r_end"   "$sub_mask"); re="${re%.*}"
-            nb=$(compute_broadcast "$sub_net" "$sub_mask"); nb="${nb%.*}"
-            if [[ "$rb" != "$nb" || "$re" != "$nb" ]]; then
-                log_error "Range must fall inside network $sub_net/$sub_mask."
-                continue
-            fi
-            if [[ "$r_start" == "$r_end" ]]; then
-                log_error "Range start and end cannot be identical."
+            if ! validate_subnet_pool "$sub_net" "$sub_mask" "$r_start" "$r_end"; then
+                log_error "Range must be ordered and inside the usable hosts of $sub_net/$sub_mask."
                 continue
             fi
             break
@@ -479,8 +895,8 @@ configure_dhcp() {
             read -p "  Router / Gateway IP [$def_gw]: " gw
             if is_cancel "$gw"; then return; fi
             [ -z "$gw" ] && gw="$def_gw"
-            if is_valid_ipv4 "$gw"; then break; fi
-            log_error "Invalid IPv4 address."
+            if validate_subnet_gateway "$sub_net" "$sub_mask" "$r_start" "$r_end" "$gw"; then break; fi
+            log_error "Gateway must be a usable host inside the subnet and outside the DHCP range."
         done
 
         while true; do
@@ -491,9 +907,13 @@ configure_dhcp() {
             log_error "Invalid IPv4 address."
         done
 
-        read -p "  Subnet Domain Name [$global_domain]: " s_dom
-        if is_cancel "$s_dom"; then return; fi
-        [ -z "$s_dom" ] && s_dom="$global_domain"
+        while true; do
+            read -p "  Subnet Domain Name [$global_domain]: " s_dom
+            if is_cancel "$s_dom"; then return; fi
+            [ -z "$s_dom" ] && s_dom="$global_domain"
+            is_valid_domain "$s_dom" && break
+            log_error "Enter a valid domain name."
+        done
 
         subnets+=("SUBNET=$sub_net|NETMASK=$sub_mask|RANGE_START=$r_start|RANGE_END=$r_end|ROUTER=$gw|DNS=$s_dns|DOMAIN=$s_dom|BCAST=$bcast")
 
@@ -551,40 +971,66 @@ configure_dhcp() {
         return
     fi
 
-    # ------ Apply: Backup & Write ------
+    # ------ Apply: Backup, Stage, Validate & Install ------
     log_info "Creating backups before applying changes..."
+    local timestamp dhcpd_existed=0 iface_existed=0 dhcpd_backup="" iface_backup=""
+    local dhcpd_candidate="" iface_candidate="" iface_var="$IFACE_VAR"
+    timestamp="$(date +%Y%m%d%H%M%S)_$$"
 
-    local timestamp
-    timestamp=$(date +%Y%m%d%H%M%S)
-
-    # Backup interface config file
-    if [ -n "$IFACE_CONFIG_FILE" ] && [ -f "$IFACE_CONFIG_FILE" ]; then
-        cp "$IFACE_CONFIG_FILE" "${IFACE_CONFIG_FILE}.bak.${timestamp}"
-        log_success "Backed up ${IFACE_CONFIG_FILE} → ${IFACE_CONFIG_FILE}.bak.${timestamp}"
-    fi
-
-    # Backup dhcpd.conf
     if [ -f "$DHCPD_CONF" ]; then
-        cp "$DHCPD_CONF" "${DHCPD_CONF}.bak.${timestamp}"
-        log_success "Backed up ${DHCPD_CONF} → ${DHCPD_CONF}.bak.${timestamp}"
+        dhcpd_existed=1
+        dhcpd_backup="${DHCPD_CONF}.bak.${timestamp}"
     fi
-
-    # Write interface config
+    if [ -n "$IFACE_CONFIG_FILE" ] && [ -f "$IFACE_CONFIG_FILE" ]; then
+        iface_existed=1
+        iface_backup="${IFACE_CONFIG_FILE}.bak.${timestamp}"
+    fi
+    mutation_register_snapshot "$DHCPD_CONF" "$dhcpd_backup" "$dhcpd_existed"
     if [ -n "$IFACE_CONFIG_FILE" ]; then
-        mkdir -p "$(dirname "$IFACE_CONFIG_FILE")"
-        if [ -f "$IFACE_CONFIG_FILE" ] && grep -q "^${IFACE_VAR}=" "$IFACE_CONFIG_FILE" 2>/dev/null; then
-            sed -i "s|^${IFACE_VAR}=.*|${IFACE_VAR}=\"${selected_ifaces}\"|" "$IFACE_CONFIG_FILE"
-        else
-            echo "${IFACE_VAR}=\"${selected_ifaces}\"" >> "$IFACE_CONFIG_FILE"
-        fi
-        log_success "Updated interface binding in ${IFACE_CONFIG_FILE}"
+        mutation_register_snapshot "$IFACE_CONFIG_FILE" "$iface_backup" "$iface_existed"
+    fi
+    if [ "$dhcpd_existed" -eq 1 ]; then
+        create_backup_file "$DHCPD_CONF" "$dhcpd_backup" || { log_error "Could not back up $DHCPD_CONF"; return 1; }
+        log_success "Backed up ${DHCPD_CONF} → ${dhcpd_backup}"
+    fi
+    if [ "$iface_existed" -eq 1 ]; then
+        create_backup_file "$IFACE_CONFIG_FILE" "$iface_backup" || { log_error "Could not back up $IFACE_CONFIG_FILE"; return 1; }
+        log_success "Backed up ${IFACE_CONFIG_FILE} → ${iface_backup}"
     fi
 
-    # Write dhcpd.conf
-    mkdir -p /etc/dhcp
+    if ! make_candidate_file "$DHCPD_CONF" dhcpd_candidate; then
+        log_error "Could not create a staged DHCP configuration."
+        return 1
+    fi
+    if [[ "$config_mode" == "append" && -f "$DHCPD_CONF" ]]; then
+        cp -p "$DHCPD_CONF" "$dhcpd_candidate" || { rm -f "$dhcpd_candidate"; log_error "Could not stage existing DHCP configuration."; return 1; }
+    fi
 
-    if [ "$config_mode" == "replace" ]; then
-        cat > "$DHCPD_CONF" <<EOF
+    if [ -n "$IFACE_CONFIG_FILE" ]; then
+        if ! make_candidate_file "$IFACE_CONFIG_FILE" iface_candidate; then
+            rm -f "$dhcpd_candidate"
+            log_error "Could not create a staged interface configuration."
+            return 1
+        fi
+        if [ -f "$IFACE_CONFIG_FILE" ]; then
+            cp -p "$IFACE_CONFIG_FILE" "$iface_candidate" || { rm -f "$dhcpd_candidate" "$iface_candidate"; log_error "Could not stage interface configuration."; return 1; }
+        fi
+        mutation_register_candidate "${iface_candidate}.new"
+        if ! awk -v key="$iface_var" -v value="$selected_ifaces" '
+            BEGIN { found=0 }
+            index($0, key "=") == 1 { if (!found++) print key "=\"" value "\""; next }
+            { print }
+            END { if (!found) print key "=\"" value "\"" }
+        ' "$iface_candidate" > "${iface_candidate}.new"; then
+            rm -f "$dhcpd_candidate" "$iface_candidate" "${iface_candidate}.new"
+            log_error "Could not render staged interface configuration."
+            return 1
+        fi
+        mv -f "${iface_candidate}.new" "$iface_candidate" || { rm -f "$dhcpd_candidate" "$iface_candidate" "${iface_candidate}.new"; log_error "Could not prepare staged interface configuration."; return 1; }
+    fi
+
+    if [[ "$config_mode" == "replace" ]]; then
+        if ! cat > "$dhcpd_candidate" <<EOF
 # ==============================================================================
 # DHCP Server Configuration
 # Generated by dhcp-setup.sh on $(date)
@@ -601,14 +1047,24 @@ authoritative;
 ddns-update-style none;
 
 EOF
+        then
+            rm -f "$dhcpd_candidate" "$iface_candidate"
+            log_error "Could not write staged DHCP configuration."
+            return 1
+        fi
     else
-        cat >> "$DHCPD_CONF" <<EOF
+        if ! cat >> "$dhcpd_candidate" <<EOF
 
 # ==============================================================================
 # Appended by dhcp-setup.sh on $(date)
 # ==============================================================================
 
 EOF
+        then
+            rm -f "$dhcpd_candidate" "$iface_candidate"
+            log_error "Could not append staged DHCP configuration."
+            return 1
+        fi
     fi
 
     for idx in "${!subnets[@]}"; do
@@ -616,15 +1072,12 @@ EOF
         s_net="${s_net#*=}"; s_mask="${s_mask#*=}"; r_start="${r_start#*=}"
         r_end="${r_end#*=}"; router="${router#*=}"; dns="${dns#*=}"; domain="${domain#*=}"
         bcast="${bcast#*=}"
-
-        # SAFETY GUARD: an empty broadcast produced dhcpd syntax errors
-        # ("semicolon expected / option ^"). Never write a broken line.
         if [ -z "$bcast" ]; then
-            log_error "Internal error: broadcast for $s_net is empty - aborting before writing config."
+            rm -f "$dhcpd_candidate" "$iface_candidate"
+            log_error "Internal error: broadcast for $s_net is empty; no live files were changed."
             return 1
         fi
-
-        cat >> "$DHCPD_CONF" <<EOF
+        if ! cat >> "$dhcpd_candidate" <<EOF
 # Subnet #$((idx+1)): $s_net/$s_mask
 subnet $s_net netmask $s_mask {
     range $r_start $r_end;
@@ -636,25 +1089,42 @@ subnet $s_net netmask $s_mask {
 }
 
 EOF
+        then
+            rm -f "$dhcpd_candidate" "$iface_candidate"
+            log_error "Could not append staged subnet configuration."
+            return 1
+        fi
     done
+
+    if command -v dhcpd >/dev/null 2>&1; then
+        log_info "Running syntax check against staged configuration..."
+        if ! dhcpd -t -cf "$dhcpd_candidate" 2>&1; then
+            rm -f "$dhcpd_candidate" "$iface_candidate"
+            log_error "Syntax check failed; existing configuration and interface binding were not changed."
+            return 1
+        fi
+        log_success "Syntax check ${GREEN}PASSED${RESET}."
+    else
+        log_warn "dhcpd binary not found — skipping syntax check. Install the DHCP server first."
+    fi
+
+    if ! install_candidate_file "$dhcpd_candidate" "$DHCPD_CONF"; then
+        rm -f "$dhcpd_candidate" "$iface_candidate"
+        log_error "Could not install DHCP configuration; no interface change was applied."
+        return 1
+    fi
+    if [ -n "$IFACE_CONFIG_FILE" ] && ! install_candidate_file "$iface_candidate" "$IFACE_CONFIG_FILE"; then
+        log_error "Interface install failed; recovering both prior configurations."
+        return 1
+    fi
 
     if [ "$config_mode" == "replace" ]; then
         log_success "Configuration written to ${GREEN}${DHCPD_CONF}${RESET}"
     else
         log_success "New subnets appended to ${GREEN}${DHCPD_CONF}${RESET}"
     fi
-
-    # ------ Syntax Check ------
-    log_info "Running syntax check..."
-    if command -v dhcpd >/dev/null 2>&1; then
-        if dhcpd -t -cf "$DHCPD_CONF" 2>&1; then
-            log_success "Syntax check ${GREEN}PASSED${RESET}."
-        else
-            log_error "Syntax check ${RED}FAILED${RESET}. You can use option 5 to rollback."
-            return
-        fi
-    else
-        log_warn "dhcpd binary not found — skipping syntax check. Install the DHCP server first."
+    if [ -n "$IFACE_CONFIG_FILE" ]; then
+        log_success "Updated interface binding in ${IFACE_CONFIG_FILE}"
     fi
 
     # ------ Restart Service ------
@@ -666,7 +1136,8 @@ EOF
         if systemctl restart "$DHCP_SERVICE" 2>&1; then
             log_success "DHCP service (${DHCP_SERVICE}) restarted successfully!"
         else
-            log_error "Failed to restart ${DHCP_SERVICE}. Check logs with option 4 (Debug)."
+            log_error "Service restart failed; recovering prior DHCP and interface configuration."
+            return 1
         fi
     fi
 }
@@ -683,6 +1154,7 @@ debug_dhcp() {
 
     local pass_count=0
     local fail_count=0
+    local skip_count=0
 
     # --- Check 1: dhcpd.conf exists ---
     echo -e "\n  ${BOLD}[Check 1] Configuration File Existence${RESET}"
@@ -712,15 +1184,16 @@ debug_dhcp() {
             fail_count=$((fail_count + 1))
         fi
     else
-        log_warn "dhcpd binary not found — cannot run syntax check."
+        log_warn "dhcpd binary not found — syntax check skipped."
         log_warn "Install DHCP server first (option 1)."
+        skip_count=$((skip_count + 1))
     fi
 
     # --- Check 3: Required directives ---
     echo -e "\n  ${BOLD}[Check 3] Required Directives${RESET}"
     local missing_directives=0
     for directive in "default-lease-time" "max-lease-time" "authoritative" "subnet"; do
-        if grep -q "$directive" "$DHCPD_CONF" 2>/dev/null; then
+        if has_required_directive "$directive" "$DHCPD_CONF"; then
             log_success "Found directive: ${CYAN}$directive${RESET}"
         else
             log_error "Missing directive: ${RED}$directive${RESET}"
@@ -747,6 +1220,7 @@ debug_dhcp() {
         fi
     else
         log_warn "Interface config file not found at $IFACE_CONFIG_FILE"
+        skip_count=$((skip_count + 1))
     fi
 
     # --- Check 5: Service status ---
@@ -780,11 +1254,13 @@ debug_dhcp() {
     # --- Final Verdict ---
     echo ""
     echo -e "  ${BOLD}═══════════════════════════════════════════${RESET}"
-    if [ $fail_count -eq 0 ]; then
-        echo -e "  ${GREEN}${BOLD}  VERDICT: ALL CHECKS PASSED ✓ ($pass_count/$pass_count)${RESET}"
-    else
-        echo -e "  ${RED}${BOLD}  VERDICT: $fail_count CHECK(S) FAILED${RESET}, ${GREEN}$pass_count PASSED${RESET}"
+    if [ "$fail_count" -gt 0 ]; then
+        echo -e "  ${RED}${BOLD}  VERDICT: $fail_count CHECK(S) FAILED${RESET}, ${GREEN}$pass_count PASSED${RESET}, ${YELLOW}$skip_count SKIPPED${RESET}"
         echo -e "  ${YELLOW}  Tip: Use option 5 (Rollback) if you need to restore a previous config.${RESET}"
+    elif [ "$skip_count" -gt 0 ]; then
+        echo -e "  ${YELLOW}${BOLD}  VERDICT: PASSED WITH WARNINGS${RESET} (${pass_count} passed, ${skip_count} skipped)"
+    else
+        echo -e "  ${GREEN}${BOLD}  VERDICT: ALL CHECKS PASSED ✓ ($pass_count passed)${RESET}"
     fi
     echo -e "  ${BOLD}═══════════════════════════════════════════${RESET}"
 }
@@ -804,16 +1280,14 @@ rollback_config() {
     local backups=()
 
     # Scan dhcpd.conf backups
-    if ls "${DHCPD_CONF}".bak.* 1>/dev/null 2>&1; then
-        for f in "${DHCPD_CONF}".bak.*; do
-            backups+=("$f")
-        done
-    fi
+    for f in "${DHCPD_CONF}".bak.* "${DHCPD_CONF}".pre-rollback.*; do
+        [ -f "$f" ] && backups+=("$f")
+    done
 
     # Scan interface config backups
-    if [ -n "$IFACE_CONFIG_FILE" ] && ls "${IFACE_CONFIG_FILE}".bak.* 1>/dev/null 2>&1; then
-        for f in "${IFACE_CONFIG_FILE}".bak.*; do
-            backups+=("$f")
+    if [ -n "$IFACE_CONFIG_FILE" ]; then
+        for f in "${IFACE_CONFIG_FILE}".bak.* "${IFACE_CONFIG_FILE}".pre-rollback.*; do
+            [ -f "$f" ] && backups+=("$f")
         done
     fi
 
@@ -822,8 +1296,15 @@ rollback_config() {
         return
     fi
 
-    # Sort backups by timestamp (newest first)
-    mapfile -t backups_sorted < <(printf '%s\n' "${backups[@]}" | sort -r)
+    # Sort backup files by their timestamp suffix (newest first)
+    local backup timestamp_suffix
+    local backup_entries=()
+    for backup in "${backups[@]}"; do
+        timestamp_suffix="${backup##*.bak.}"
+        [[ "$timestamp_suffix" == "$backup" ]] && timestamp_suffix="${backup##*.pre-rollback.}"
+        backup_entries+=("${timestamp_suffix}|${backup}")
+    done
+    mapfile -t backups_sorted < <(printf '%s\n' "${backup_entries[@]}" | sort -r | cut -d'|' -f2-)
 
     echo -e "  Available backups (newest first):"
     echo ""
@@ -858,9 +1339,9 @@ rollback_config() {
 
     # Determine the restore target
     local restore_target=""
-    if [[ "$selected_backup" == ${DHCPD_CONF}.bak.* ]]; then
+    if [[ "$selected_backup" == "${DHCPD_CONF}.bak."* || "$selected_backup" == "${DHCPD_CONF}.pre-rollback."* ]]; then
         restore_target="$DHCPD_CONF"
-    elif [[ "$selected_backup" == ${IFACE_CONFIG_FILE}.bak.* ]]; then
+    elif [[ -n "$IFACE_CONFIG_FILE" && ( "$selected_backup" == "${IFACE_CONFIG_FILE}.bak."* || "$selected_backup" == "${IFACE_CONFIG_FILE}.pre-rollback."* ) ]]; then
         restore_target="$IFACE_CONFIG_FILE"
     else
         log_error "Cannot determine restore target for: $selected_backup"
@@ -879,27 +1360,62 @@ rollback_config() {
         return
     fi
 
-    # Create a safety backup of the current file before rollback
+    local target_existed=0 safety_backup="" safety_timestamp rollback_candidate
     if [ -f "$restore_target" ]; then
-        local safety_ts
-        safety_ts=$(date +%Y%m%d%H%M%S)
-        cp "$restore_target" "${restore_target}.pre-rollback.${safety_ts}"
-        log_info "Safety backup of current config: ${restore_target}.pre-rollback.${safety_ts}"
+        target_existed=1
+        safety_timestamp="$(date +%Y%m%d%H%M%S)_$$"
+        safety_backup="${restore_target}.pre-rollback.${safety_timestamp}"
+    fi
+    mutation_register_snapshot "$restore_target" "$safety_backup" "$target_existed"
+    if [ "$target_existed" -eq 1 ]; then
+        if ! create_backup_file "$restore_target" "$safety_backup"; then
+            log_error "Could not create a safety backup; rollback was not applied."
+            return 1
+        fi
+        log_info "Safety backup of current config: ${safety_backup}"
     fi
 
-    cp "$selected_backup" "$restore_target"
+    if [ ! -f "$selected_backup" ] || ! make_candidate_file "$restore_target" rollback_candidate || ! cp -p "$selected_backup" "$rollback_candidate"; then
+        rm -f "${rollback_candidate:-}"
+        log_error "Could not stage the selected backup; rollback was not applied."
+        return 1
+    fi
+    if [[ "$restore_target" == "$DHCPD_CONF" ]] && command -v dhcpd >/dev/null 2>&1; then
+        if ! dhcpd -t -cf "$rollback_candidate" 2>&1; then
+            rm -f "$rollback_candidate"
+            log_error "Selected DHCP backup failed syntax validation; current configuration was not changed."
+            return 1
+        fi
+    elif [[ "$restore_target" == "$DHCPD_CONF" ]]; then
+        log_warn "dhcpd binary not found — skipping rollback syntax check."
+    fi
+    if ! install_candidate_file "$rollback_candidate" "$restore_target"; then
+        log_error "Could not restore $restore_target from $selected_backup; recovering current state."
+        return 1
+    fi
     log_success "Restored ${GREEN}${restore_target}${RESET} from backup."
 
-    # Restart service after rollback
     read -p "  Restart DHCP service now? [Y/n/c]: " restart_confirm
     if is_cancel "$restart_confirm" || [[ "$restart_confirm" =~ ^[Nn]$ ]]; then
         log_info "Service restart skipped."
+        mutation_forget_changed "$restore_target"
+    elif systemctl restart "$DHCP_SERVICE" 2>&1; then
+        log_success "DHCP service restarted successfully after rollback."
+        mutation_forget_changed "$restore_target"
     else
-        if systemctl restart "$DHCP_SERVICE" 2>&1; then
-            log_success "DHCP service restarted successfully after rollback."
+        log_error "Failed to restart service; restoring the pre-rollback configuration."
+        if restore_config_file "$restore_target" "$safety_backup" "$target_existed"; then
+            mutation_forget_changed "$restore_target"
+            if systemctl restart "$DHCP_SERVICE" 2>&1; then
+                log_info "Service restarted with the pre-rollback configuration."
+            else
+                log_error "Service also failed to restart with the pre-rollback configuration."
+            fi
         else
-            log_error "Failed to restart service. Use option 4 (Debug) to investigate."
+            log_error "Could not restore pre-rollback state; safety backup: ${safety_backup:-absent target}."
+            return 1
         fi
+        return 1
     fi
 }
 
@@ -1025,9 +1541,25 @@ detect_existing_config() {
             # Find the closing brace of THIS subnet block and scan inside it
             local block
             block=$(awk -v net="$s_net" '
-                $0 ~ "^[[:space:]]*subnet[[:space:]]+" net "[[:space:]]+netmask" { inblock=1 }
-                inblock { print }
-                inblock && /^[[:space:]]*}/ { exit }
+                !inblock {
+                    line=$0
+                    sub(/#.*/, "", line)
+                    if (line ~ /^[[:space:]]*subnet[[:space:]]/) {
+                        sub(/^[[:space:]]+/, "", line)
+                        n=split(line, fields, /[[:space:]]+/)
+                        if (fields[2] == net) inblock=1
+                    }
+                }
+                inblock {
+                    print
+                    line=$0
+                    sub(/#.*/, "", line)
+                    opens=gsub(/{/, "{", line)
+                    closes=gsub(/}/, "}", line)
+                    depth += opens - closes
+                    if (opens > 0) started=1
+                    if (started && depth <= 0) exit
+                }
             ' "$DHCPD_CONF")
 
             local r_start r_end router dns
@@ -1099,7 +1631,7 @@ add_subnet_to_existing() {
         local def_mask="255.255.255.0"
         local def_gw="192.168.$((30 + count*10)).1"
 
-        local sub_net sub_mask r_start r_end gw s_dns s_dom bcast
+        local sub_net sub_mask r_start r_end gw s_dns s_dom bcast defaults def_start def_end
 
         while true; do
             read -p "  Subnet Network IP [$def_net]: " sub_net
@@ -1131,25 +1663,29 @@ add_subnet_to_existing() {
             log_error "Invalid netmask."
         done
 
+        if ! subnet_network_valid "$sub_net" "$sub_mask"; then
+            log_error "Subnet address must be aligned to a usable network mask."
+            continue
+        fi
         bcast=$(compute_broadcast "$sub_net" "$sub_mask")
-        local net_prefix="${bcast%.*}"
+        defaults=$(default_subnet_values "$sub_net" "$sub_mask") || continue
+        IFS='|' read -r def_start def_end def_gw <<< "$defaults"
 
         while true; do
-            read -p "  DHCP Range Start [${net_prefix}.100]: " r_start
+            read -p "  DHCP Range Start [$def_start]: " r_start
             if is_cancel "$r_start"; then log_warn "Cancelled."; return 1; fi
-            [ -z "$r_start" ] && r_start="${net_prefix}.100"
+            [ -z "$r_start" ] && r_start="$def_start"
             if ! is_valid_ipv4 "$r_start"; then log_error "Invalid IP."; continue; fi
 
-            read -p "  DHCP Range End   [${net_prefix}.200]: " r_end
+            read -p "  DHCP Range End   [$def_end]: " r_end
             if is_cancel "$r_end"; then log_warn "Cancelled."; return 1; fi
-            [ -z "$r_end" ] && r_end="${net_prefix}.200"
+            [ -z "$r_end" ] && r_end="$def_end"
             if ! is_valid_ipv4 "$r_end"; then log_error "Invalid IP."; continue; fi
 
-            local rb re nb
-            rb=$(compute_broadcast "$r_start" "$sub_mask"); rb="${rb%.*}"
-            re=$(compute_broadcast "$r_end"   "$sub_mask"); re="${re%.*}"
-            nb=$(compute_broadcast "$sub_net" "$sub_mask"); nb="${nb%.*}"
-            [[ "$rb" != "$nb" || "$re" != "$nb" ]] && { log_error "Range outside network $sub_net/$sub_mask."; continue; }
+            if ! validate_subnet_pool "$sub_net" "$sub_mask" "$r_start" "$r_end"; then
+                log_error "Range must be ordered and inside the usable hosts of $sub_net/$sub_mask."
+                continue
+            fi
             break
         done
 
@@ -1157,8 +1693,8 @@ add_subnet_to_existing() {
             read -p "  Router / Gateway IP [$def_gw]: " gw
             if is_cancel "$gw"; then log_warn "Cancelled."; return 1; fi
             [ -z "$gw" ] && gw="$def_gw"
-            is_valid_ipv4 "$gw" && break
-            log_error "Invalid IPv4 address."
+            validate_subnet_gateway "$sub_net" "$sub_mask" "$r_start" "$r_end" "$gw" && break
+            log_error "Gateway must be a usable host inside the subnet and outside the DHCP range."
         done
 
         local global_dns
@@ -1177,9 +1713,13 @@ add_subnet_to_existing() {
         global_domain=$(grep -oP 'option\s+domain-name\s+"\K[^"]+' "$DHCPD_CONF" | head -1)
         [ -z "$global_domain" ] && global_domain="lab.local"
 
-        read -p "  Subnet Domain Name [$global_domain]: " s_dom
-        if is_cancel "$s_dom"; then log_warn "Cancelled."; return 1; fi
-        [ -z "$s_dom" ] && s_dom="$global_domain"
+        while true; do
+            read -p "  Subnet Domain Name [$global_domain]: " s_dom
+            if is_cancel "$s_dom"; then log_warn "Cancelled."; return 1; fi
+            [ -z "$s_dom" ] && s_dom="$global_domain"
+            is_valid_domain "$s_dom" && break
+            log_error "Enter a valid domain name."
+        done
 
         new_subnets+=("SUBNET=$sub_net|NETMASK=$sub_mask|RANGE_START=$r_start|RANGE_END=$r_end|ROUTER=$gw|DNS=$s_dns|DOMAIN=$s_dom|BCAST=$bcast")
         log_success "Subnet #$count ($sub_net/$sub_mask) queued."
@@ -1199,7 +1739,7 @@ add_subnet_to_existing() {
     echo -e "${CYAN}${BOLD}  Review — ${#new_subnets[@]} subnet(s) to append to ${DHCPD_CONF}:${RESET}"
     print_separator
     for idx in "${!new_subnets[@]}"; do
-        IFS='|' read -r a b c d e f g h <<< "${new_subnets[$idx]}"
+        IFS='|' read -r a b c d e f _ _ <<< "${new_subnets[$idx]}"
         echo -e "  ${CYAN}[Subnet $((idx+1))]${RESET} ${a#SUBNET=} / ${b#NETMASK=}"
         echo -e "      Range: ${c#RANGE_START=} - ${d#RANGE_END=}   GW: ${e#ROUTER=}   DNS: ${f#DNS=}"
     done
@@ -1212,33 +1752,50 @@ add_subnet_to_existing() {
         return 1
     fi
 
-    # --- Backup, append, verify ---
-    local ts
-    ts=$(date +%Y%m%d%H%M%S)
-    cp "$DHCPD_CONF" "${DHCPD_CONF}.bak.${ts}"
-    log_success "Backed up ${DHCPD_CONF} -> ${DHCPD_CONF}.bak.${ts}"
+    # --- Backup, stage, verify, install ---
+    local ts dhcpd_candidate dhcpd_backup
+    ts="$(date +%Y%m%d%H%M%S)_$$"
+    dhcpd_backup="${DHCPD_CONF}.bak.${ts}"
+    mutation_register_snapshot "$DHCPD_CONF" "$dhcpd_backup" 1
+    if ! create_backup_file "$DHCPD_CONF" "$dhcpd_backup"; then
+        log_error "Could not back up $DHCPD_CONF; no changes were made."
+        return 1
+    fi
+    log_success "Backed up ${DHCPD_CONF} -> ${dhcpd_backup}"
+    if ! make_candidate_file "$DHCPD_CONF" dhcpd_candidate; then
+        log_error "Could not create staged DHCP configuration."
+        return 1
+    fi
+    if ! cp -p "$DHCPD_CONF" "$dhcpd_candidate"; then
+        rm -f "$dhcpd_candidate"
+        log_error "Could not stage existing DHCP configuration."
+        return 1
+    fi
 
-    cat >> "$DHCPD_CONF" <<EOF
+    if ! cat >> "$dhcpd_candidate" <<EOF
 
 # ==============================================================================
 # Subnet(s) appended by add-subnet wizard on $(date '+%Y-%m-%d %H:%M:%S')
 # ==============================================================================
 
 EOF
+    then
+        rm -f "$dhcpd_candidate"
+        log_error "Could not append staged DHCP header."
+        return 1
+    fi
 
     for idx in "${!new_subnets[@]}"; do
         IFS='|' read -r s_net s_mask r_start r_end router dns domain bcast <<< "${new_subnets[$idx]}"
         s_net="${s_net#*=}"; s_mask="${s_mask#*=}"; r_start="${r_start#*=}"
         r_end="${r_end#*=}"; router="${router#*=}"; dns="${dns#*=}"; domain="${domain#*=}"
         bcast="${bcast#*=}"
-
-        # SAFETY GUARD (same as main wizard): never write an empty broadcast.
         if [ -z "$bcast" ]; then
-            log_error "Internal error: broadcast for $s_net is empty - aborting before writing config."
+            rm -f "$dhcpd_candidate"
+            log_error "Internal error: broadcast for $s_net is empty; live configuration was not changed."
             return 1
         fi
-
-        cat >> "$DHCPD_CONF" <<EOF
+        if ! cat >> "$dhcpd_candidate" <<EOF
 # Appended subnet #$((idx+1)): $s_net/$s_mask
 subnet $s_net netmask $s_mask {
     range $r_start $r_end;
@@ -1250,25 +1807,30 @@ subnet $s_net netmask $s_mask {
 }
 
 EOF
-    done
-
-    log_success "${#new_subnets[@]} subnet(s) appended to ${GREEN}${DHCPD_CONF}${RESET}"
-
-    # Syntax check before offering restart
-    if command -v dhcpd >/dev/null 2>&1; then
-        log_info "Running syntax check..."
-        if dhcpd -t -cf "$DHCPD_CONF" >/dev/null 2>&1; then
-            log_success "Syntax check PASSED."
-        else
-            log_error "Syntax check FAILED — restoring backup."
-            cp "${DHCPD_CONF}.bak.${ts}" "$DHCPD_CONF"
-            log_success "Original config restored from backup."
-            dhcpd -t -cf "$DHCPD_CONF" 2>&1 | sed 's/^/      /' || true
+        then
+            rm -f "$dhcpd_candidate"
+            log_error "Could not append staged subnet configuration."
             return 1
         fi
+    done
+
+    if command -v dhcpd >/dev/null 2>&1; then
+        log_info "Running syntax check..."
+        if ! dhcpd -t -cf "$dhcpd_candidate" 2>&1; then
+            rm -f "$dhcpd_candidate"
+            log_error "Syntax check FAILED; existing configuration was not changed."
+            return 1
+        fi
+        log_success "Syntax check PASSED."
     else
         log_warn "dhcpd binary not found — skipping syntax check."
     fi
+
+    if ! install_candidate_file "$dhcpd_candidate" "$DHCPD_CONF"; then
+        log_error "Could not install staged DHCP configuration; restoring prior configuration."
+        return 1
+    fi
+    log_success "${#new_subnets[@]} subnet(s) appended to ${GREEN}${DHCPD_CONF}${RESET}"
 
     read -p "  Restart DHCP service now? [Y/n/c]: " restart_confirm
     if is_cancel "$restart_confirm" || [[ "$restart_confirm" =~ ^[Nn]$ ]]; then
@@ -1277,7 +1839,8 @@ EOF
         if systemctl restart "$DHCP_SERVICE" 2>&1; then
             log_success "DHCP service restarted successfully!"
         else
-            log_error "Failed to restart ${DHCP_SERVICE}. Use option 4 (Debug)."
+            log_error "Service restart failed; restoring prior DHCP configuration."
+            return 1
         fi
     fi
 }
@@ -1325,7 +1888,7 @@ main() {
                 pause_and_clear
                 ;;
             3)
-                configure_dhcp
+                with_mutation_lock configure_dhcp || true
                 pause_and_clear
                 ;;
             4)
@@ -1333,7 +1896,7 @@ main() {
                 pause_and_clear
                 ;;
             5)
-                rollback_config
+                with_mutation_lock rollback_config || true
                 pause_and_clear
                 ;;
             6)
@@ -1353,7 +1916,7 @@ main() {
                 pause_and_clear
                 ;;
             10)
-                add_subnet_to_existing
+                with_mutation_lock add_subnet_to_existing || true
                 pause_and_clear
                 ;;
             0|q|Q|c|C|exit|quit)
@@ -1370,4 +1933,6 @@ main() {
     done
 }
 
-main
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main
+fi
