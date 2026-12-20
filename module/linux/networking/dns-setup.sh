@@ -374,6 +374,49 @@ is_valid_ip() {
     is_valid_ipv4 "$1" || is_valid_ipv6 "$1"
 }
 
+# CIDR-aware address validators for ACL entry input. Accept a plain address or
+# address/prefix-length, reusing the strict IP validators so the charset and
+# injection guarantees match the upstream/custom-DNS prompts.
+is_valid_ipv4_cidr() {
+    local entry="$1" addr pfx
+    if [[ "$entry" != */* ]]; then
+        is_valid_ipv4 "$entry"
+        return $?
+    fi
+    addr="${entry%%/*}"
+    pfx="${entry#*/}"
+    is_valid_ipv4 "$addr" || return 1
+    [[ "$pfx" =~ ^[0-9]{1,2}$ ]] || return 1
+    [ "$pfx" -le 32 ] 2>/dev/null || return 1
+    return 0
+}
+
+is_valid_ipv6_cidr() {
+    local entry="$1" addr pfx
+    if [[ "$entry" != */* ]]; then
+        is_valid_ipv6 "$entry"
+        return $?
+    fi
+    addr="${entry%%/*}"
+    pfx="${entry#*/}"
+    is_valid_ipv6 "$addr" || return 1
+    [[ "$pfx" =~ ^[0-9]{1,3}$ ]] || return 1
+    [ "$pfx" -le 128 ] 2>/dev/null || return 1
+    return 0
+}
+
+# BIND address-match list entry: IPv4/IPv6 plain or CIDR, plus the built-in
+# "any" token. Whitespace, semicolons, quotes and other metacharacters are
+# rejected implicitly because none of the accepted forms contain them.
+is_valid_acl_entry() {
+    local e="${1:-}"
+    [ -n "$e" ] || return 1
+    case "$e" in
+        any) return 0 ;;
+    esac
+    is_valid_ipv4_cidr "$e" || is_valid_ipv6_cidr "$e"
+}
+
 # ----------------------------- Environment & Distro Detection -----------------
 
 check_privileges() {
@@ -1151,6 +1194,97 @@ select_upstream_dns() {
     return 0
 }
 
+# select_custom_acl
+#   Interactive builder for a user-defined BIND address-match list used by
+#   allow-query AND allow-recursion (the same coupling the preset ACL choices
+#   use). Entries are IPv4/IPv6 addresses or CIDR subnets, validated before
+#   acceptance. Sets globals CUSTOM_ACL_BLOCK and CUSTOM_RRL_BLOCK (RRL only
+#   for an open resolver). Returns 1 if the admin cancels / provides nothing.
+select_custom_acl() {
+    CUSTOM_ACL_BLOCK=""
+    CUSTOM_RRL_BLOCK=""
+
+    echo ""
+    echo -e "${BOLD}  Custom query & recursion ACL${RESET}"
+    echo "    Enter allowed client addresses/networks, one per line."
+    echo "    IPv4: 192.168.1.5  or  10.0.0.0/8"
+    echo "    IPv6: ::1  or  2001:db8::/32"
+    echo "    The BIND token 'any' is also accepted (open resolver)."
+    echo "    Press Enter on an empty line when done, or type 'c' to cancel."
+
+    local -a acl_entries=()
+    local ce="" trimmed=""
+    while true; do
+        if ! prompt_value "    ACL entry (IP/CIDR, or Enter to finish): " ce; then
+            log_warn "Custom ACL selection cancelled."
+            return 1
+        fi
+        trimmed="$(printf '%s' "$ce" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+        if [ -z "$trimmed" ]; then
+            break
+        fi
+        if ! is_valid_acl_entry "$trimmed"; then
+            log_error "Invalid ACL entry '${trimmed}'. Use an IPv4/IPv6 address or CIDR (e.g. 192.168.1.5, 10.0.0.0/8, ::1, 2001:db8::/32), or 'any'."
+            continue
+        fi
+        acl_entries+=("$trimmed")
+        log_success "Added ACL entry: ${trimmed}"
+    done
+
+    if [ "${#acl_entries[@]}" -eq 0 ]; then
+        log_warn "No custom ACL entries provided; nothing to configure."
+        return 1
+    fi
+
+    local block="" e=""
+    for e in "${acl_entries[@]}"; do
+        block+="${e}; "
+    done
+    CUSTOM_ACL_BLOCK="$block"
+
+    # Open-resolver safety gate, mirroring preset choice 2: warn, confirm, and
+    # offer RRL when the list permits everyone (any / 0.0.0.0/0 / ::/0).
+    local is_open=0
+    for e in "${acl_entries[@]}"; do
+        case "$e" in
+            any|0.0.0.0/0|::/0) is_open=1 ;;
+        esac
+    done
+
+    if [ "$is_open" -eq 1 ]; then
+        log_warn "WARNING: your custom ACL permits ALL clients (an OPEN recursive resolver)."
+        log_warn "Anyone on the internet can use this server to attack others (DNS amplification)."
+        local open_confirm=""
+        if ! prompt_yes_no "  Continue with this open resolver? [y/N/c]: " open_confirm "no"; then
+            log_warn "Custom ACL cancelled by user. No changes made."
+            return 1
+        fi
+        if [ "$open_confirm" != "y" ]; then
+            log_warn "Custom ACL cancelled by user. No changes made."
+            return 1
+        fi
+
+        local rrl_ans=""
+        if ! prompt_yes_no "  Enable Response Rate Limiting (RRL) to reduce amplification attacks? [Y/n/c]: " rrl_ans "yes"; then
+            log_warn "Custom ACL cancelled by user. No changes made."
+            return 1
+        fi
+        if [ "$rrl_ans" = "y" ]; then
+            CUSTOM_RRL_BLOCK='    rate-limit {
+        responses-per-second 5;
+        window 5;
+        slip 2;
+    };'
+            log_success "Response Rate Limiting (RRL) will be enabled for this open resolver."
+        else
+            CUSTOM_RRL_BLOCK=""
+            log_warn "RRL skipped. Open resolver remains unthrottled (higher amplification risk)."
+        fi
+    fi
+
+    return 0
+}
+
 # ----------------------------- Internet Resolve Mode Setup --------------------
 
 setup_internet_resolve_bind9() {
@@ -1172,9 +1306,10 @@ setup_internet_resolve_bind9() {
     echo "    1) Localhost and Local Subnets (127.0.0.1, 192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12) [Recommended]"
     echo "    2) Any client (0.0.0.0/0 - Open recursive resolver)"
     echo "    3) Localhost only (127.0.0.1)"
+    echo "    4) Custom address list (enter your own IPv4/IPv6 IPs or CIDR subnets)"
     echo "    0) Cancel"
     echo ""
-    if ! prompt_choice "  Enter choice [1-3, default: 1, or 'c' to cancel]: " acl_choice; then
+    if ! prompt_choice "  Enter choice [1-4, default: 1, or 'c' to cancel]: " acl_choice; then
         log_warn "Configuration cancelled by user. No changes made."
         return 1
     fi
@@ -1221,6 +1356,11 @@ setup_internet_resolve_bind9() {
                 rrl_options_block=""
                 log_warn "RRL skipped. Open resolver remains unthrottled (higher amplification risk)."
             fi
+            ;;
+        4)
+            select_custom_acl || return 1
+            acl_block="$CUSTOM_ACL_BLOCK"
+            rrl_options_block="$CUSTOM_RRL_BLOCK"
             ;;
         3)
             acl_block="127.0.0.1; ::1;"
