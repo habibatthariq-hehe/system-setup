@@ -256,6 +256,60 @@ is_valid_hostname_label() {
     [[ "$h" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ ]]
 }
 
+# Record-owner validator for the Manage-Zones add/remove flows. Unlike
+# is_valid_hostname_label (real single-label host/NS names only), this accepts
+# the owner forms BIND and named-checkzone allow but the strict regex blocked:
+#   "@"                       zone apex
+#   "*" / "*.foo"             wildcard (only as the leftmost label)
+#   "_dmarc", "default._domainkey", "_acme-challenge", "_sip._tcp"
+#                             leading-underscore / dotted service labels
+#   "east.web-01"             controlled multi-label relative owners
+# Owners stay relative (no trailing-dot absolute FQDN). The positive allowlist
+# is also the injection boundary: only letters, digits, underscore, hyphen and
+# dot separators (plus a leading "*" or apex "@") can match, so whitespace,
+# ';', '"', braces, '$', backslash, newlines and other metacharacters are
+# rejected. named-checkzone remains the authoritative backstop.
+is_valid_record_owner() {
+    local o="${1:-}"
+    [ -n "$o" ] || return 1
+
+    # Reject absolute/FQDN owners (trailing dot) and empty labels ("..").
+    if [[ "$o" == *. || "$o" == *..* ]]; then
+        return 1
+    fi
+
+    local label='[A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?'
+    local re_apex='^@$'
+    local re_wild='^\*$'
+    local re_wild_sub="^\*\.(${label})(\.(${label}))*$"
+    local re_name="^(${label})(\.(${label}))*$"
+
+    [[ "$o" =~ $re_apex ]] && return 0
+    [[ "$o" =~ $re_wild ]] && return 0
+    [[ "$o" =~ $re_wild_sub ]] && return 0
+    [[ "$o" =~ $re_name ]] && return 0
+    return 1
+}
+
+# _ere_escape STRING
+#   Escape ERE metacharacters in STRING so it matches literally when
+#   interpolated into a `grep -E` pattern. Record owners may contain "*"
+#   (wildcard) and "." / "_" (multi-label/service names); unescaped, "*" is
+#   read as a regex quantifier and breaks the remove/replace greps.
+_ere_escape() {
+    local s="$1" out="" c="" i
+    for (( i=0; i<${#s}; i++ )); do
+        c="${s:i:1}"
+        case "$c" in
+            '.'|$'\\'|'*'|'+'|'?'|'('|')'|'['|']'|'{'|'}'|'^'|'$'|'|')
+                out+="\\$c" ;;
+            *)
+                out+="$c" ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+
 # IPv6 validation (full and ::-compressed forms, optional zone-id rejected).
 # Checks character set, at most one "::", valid 1-4-hex-digit groups, and
 # that the total group count is correct (8 uncompressed; <8 compressed).
@@ -727,20 +781,73 @@ preserve_rhel_named_conf() {
     [ -n "$orig_master" ] && [ -n "$tmp_conf" ] || return 0
     [ -f "$orig_master" ] && [ -f "$tmp_conf" ] || return 0
 
-    # 1) Preserve additional top-level include lines (notably the distro
-    #    root.key include and any admin drop-in files). Skip includes the
-    #    generated config already references to avoid duplicate declarations.
-    local inc_line="" inc_path=""
-    while IFS= read -r inc_line; do
+    # 1) Preserve existing include lines while keeping their ORIGINAL CONTEXT.
+    #    A plain line grep cannot tell a top-level include from one nested in
+    #    options {}; notably RHEL's `include crypto-policies/.../bind.config;`
+    #    lives INSIDE options and its disable-algorithms / disable-ds-digests
+    #    statements are options-only. Appending such an include at global scope
+    #    makes named-checkconf reject the generated config ("unknown option").
+    #    A brace/context-aware awk classifies each include as:
+    #      OPT   - inside the options {} block -> re-inject at the marker (step 2)
+    #      TOP   - depth 0 top-level include   -> append at end (root.key, ...)
+    #      OTHER - nested in another block     -> warn; never relocate to global
+    #    Includes the template already emits (rfc1912.zones, named.conf.local)
+    #    are skipped by the dedup grep.
+    local inc_ctx="" inc_line="" inc_path="" preserved_opt_inc=""
+    while IFS=$'\t' read -r inc_ctx inc_line; do
         [ -n "$inc_line" ] || continue
         inc_path="$(printf '%s' "$inc_line" | sed -E 's/.*include[[:space:]]+"([^"]+)".*/\1/' 2>/dev/null)" || inc_path=""
         [ -n "$inc_path" ] || continue
         if grep -qF "include \"${inc_path}\"" "$tmp_conf" 2>/dev/null; then
             continue
         fi
-        printf '\n%s\n' "$inc_line" >> "$tmp_conf" 2>/dev/null || true
-        log_info "Preserved existing include from $(basename "$orig_master"): ${inc_path}"
-    done < <(grep -E '^[[:space:]]*include[[:space:]]+"[^"]+"[[:space:]]*;' "$orig_master" 2>/dev/null || true)
+        case "$inc_ctx" in
+            OPT)
+                preserved_opt_inc+="    $(printf '%s' "$inc_line" | sed 's/^[[:space:]]*//' 2>/dev/null)"$'\n'
+                log_info "Preserved in-options include from $(basename "$orig_master"): ${inc_path}"
+                ;;
+            TOP)
+                printf '\n%s\n' "$inc_line" >> "$tmp_conf" 2>/dev/null || true
+                log_info "Preserved existing include from $(basename "$orig_master"): ${inc_path}"
+                ;;
+            *)
+                log_warn "Include ${inc_path} is nested in a non-options block in $(basename "$orig_master"); cannot auto-relocate it to the managed template. Merge manually if required."
+                ;;
+        esac
+    done < <(awk '
+        BEGIN { depth = 0; in_options = 0 }
+        {
+            line = $0
+            work = line
+            gsub(/\/\*.*\*\//, "", work)
+            sub(/\/\/.*/, "", work)
+            sub(/#.*/, "", work)
+
+            is_inc = (line ~ /^[[:space:]]*include[[:space:]]+"[^"]+"[[:space:]]*;/)
+            if (is_inc) {
+                if (depth == 0) {
+                    ctx = "TOP"
+                } else if (in_options == 1) {
+                    ctx = "OPT"
+                } else {
+                    ctx = "OTHER"
+                }
+                print ctx "\t" line
+            }
+
+            if (work ~ /^[[:space:]]*options[[:space:]]*\{/) {
+                in_options = 1
+            }
+
+            opens  = gsub(/\{/, "{", work)
+            closes = gsub(/\}/, "}", work)
+            depth += opens - closes
+            if (depth <= 0) {
+                depth = 0
+                in_options = 0
+            }
+        }
+    ' "$orig_master" 2>/dev/null || true)
 
     # 2) Preserve distro key/path option statements the managed template does
     #    not reproduce. Taken from the live original so only directives valid
@@ -756,6 +863,14 @@ preserve_rhel_named_conf() {
         fi
         preserved_opts+="    $(printf '%s' "$opt_line" | sed 's/^[[:space:]]*//' 2>/dev/null)"$'\n'
     done < <(grep -E '^[[:space:]]*(managed-keys-directory|secroots-file|recursing-file|bindkeys-file|key-directory)[[:space:]]' "$orig_master" 2>/dev/null || true)
+
+    # In-options includes (OPT, e.g. RHEL crypto-policies bind.config) were
+    # collected by the context-aware scan above; fold them into the same marker
+    # injection so they stay inside options {} (global scope would reject their
+    # options-only disable-algorithms / disable-ds-digests statements).
+    if [ -n "$preserved_opt_inc" ]; then
+        preserved_opts+="$preserved_opt_inc"
+    fi
 
     # Inject preserved options at the marker (a valid BIND comment if empty).
     # Pass via ENVIRON so multi-line content is not escape-processed by awk -v.
@@ -1404,13 +1519,28 @@ test_dns_resolution() {
 
     for domain in "${test_domains[@]}"; do
         if command -v dig &> /dev/null; then
-            local res
-            res=$(dig @127.0.0.1 "$domain" +short +time=2 +tries=2 2>/dev/null | head -n 1) || true
-            if [ -n "$res" ]; then
-                log_success "Resolved ${domain} -> ${res} (via 127.0.0.1)"
+            local out="" rc=0 ans="" reason=""
+            # NOTE: dig prints its ";; communications error / connection
+            # refused / timed out" diagnostics to STDOUT (the 2>/dev/null only
+            # hides real stderr). The old `... | head -n1` captured that error
+            # text and the non-empty check reported a false [OK]. Capture full
+            # stdout, then treat only a non-comment answer line as a result.
+            out=$(dig @127.0.0.1 "$domain" +short +time=2 +tries=2 2>/dev/null) || rc=$?
+            ans=$(awk '
+                /^[[:space:]]*;;/ { next }
+                /^[[:space:]]*$/ { next }
+                { print; exit }
+            ' <<< "$out") || true
+            if [ -n "$ans" ]; then
+                log_success "Resolved ${domain} -> ${ans} (via 127.0.0.1)"
                 success_count=$((success_count+1))
             else
-                log_error "Failed to resolve ${domain} via 127.0.0.1"
+                reason=$(grep -E 'communications error|connection refused|timed out|no servers could be reached|SERVFAIL|status:|ANSWER: 0' <<< "$out" | head -n1 | sed -E 's/^[[:space:]]*;;[[:space:]]*//') || true
+                if [ -n "$reason" ]; then
+                    log_error "Failed to resolve ${domain} via 127.0.0.1: ${reason}"
+                else
+                    log_error "Failed to resolve ${domain} via 127.0.0.1 (no answer; dig exit ${rc})."
+                fi
             fi
         elif command -v nslookup &> /dev/null; then
             if nslookup "$domain" 127.0.0.1 &> /dev/null; then
@@ -2343,7 +2473,11 @@ zone_ptr_sync() {
     make_tmp_for "$rev_file" rtmp || return 1
     cp "$rev_file" "$rtmp" || return 1
     # Drop any existing PTR line for this octet/name, then append fresh.
-    grep -vE "^[[:space:]]*${last_octet}[[:space:]]+IN[[:space:]]+PTR[[:space:]]+${host}\.${fwd_zone}\." "$rtmp" > "${rtmp}.new" 2>/dev/null || cp "$rtmp" "${rtmp}.new"
+    # Escape the owner (wildcard/apex/multi-label) so "*" and dots match
+    # literally rather than being read as regex metacharacters.
+    local host_esc=""
+    host_esc="$(_ere_escape "$host")"
+    grep -vE "^[[:space:]]*${last_octet}[[:space:]]+IN[[:space:]]+PTR[[:space:]]+${host_esc}\.${fwd_zone}\." "$rtmp" > "${rtmp}.new" 2>/dev/null || cp "$rtmp" "${rtmp}.new"
     echo "${last_octet}    IN      PTR     ${host}.${fwd_zone}." >> "${rtmp}.new"
     mv -f "${rtmp}.new" "$rtmp" 2>/dev/null || true
     if command -v named-checkzone &> /dev/null; then
@@ -2435,10 +2569,11 @@ ensure_fqdn_dot() {
 #   NAME+TYPE line(s). Echoes the temp path. Caller must validate+install.
 _zone_remove_to_tmp() {
     local zfile="$1" ztype="$2" zname="$3"
-    local tmp=""
+    local tmp="" zname_esc=""
+    zname_esc="$(_ere_escape "$zname")"
     make_tmp_for "$zfile" tmp || return 1
     cp "$zfile" "$tmp" || return 1
-    grep -vE "^[[:space:]]*${zname}[[:space:]]+IN[[:space:]]+${ztype}[[:space:]]+" "$tmp" > "${tmp}.del" 2>/dev/null || cp "$tmp" "${tmp}.del"
+    grep -vE "^[[:space:]]*${zname_esc}[[:space:]]+IN[[:space:]]+${ztype}[[:space:]]+" "$tmp" > "${tmp}.del" 2>/dev/null || cp "$tmp" "${tmp}.del"
     mv -f "${tmp}.del" "$tmp" 2>/dev/null || true
     printf '%s' "$tmp"
     return 0
@@ -2555,12 +2690,13 @@ manage_zones_bind9() {
                 return 0
             fi
             txn_begin
-            local new_host="" new_ip=""
-            if ! prompt_validated "  Hostname label (e.g. mail-01, or 'c' to cancel): " new_host \
-                    is_valid_hostname_label "Invalid hostname label (letters/digits/hyphens only)."; then
+            local new_host="" new_ip="" new_host_esc=""
+            if ! prompt_validated "  Record owner (e.g. mail-01, *, @, _dmarc; or 'c' to cancel): " new_host \
+                    is_valid_record_owner "Invalid owner. Allowed: hostname, '*' wildcard, '@' apex, _service label (_dmarc/_domainkey), or dotted multi-label; no spaces/quotes/semicolons."; then
                 txn_abort_quiet
                 return 0
             fi
+            new_host_esc="$(_ere_escape "$new_host")"
             if ! prompt_validated "  IPv4 for ${new_host}.${sel_zone} (or 'c' to cancel): " new_ip \
                     is_valid_ipv4 "Invalid IPv4 address." "" "  IPv4 for ${new_host}.${sel_zone} (or 'c' to cancel): "; then
                 txn_abort_quiet
@@ -2571,7 +2707,7 @@ manage_zones_bind9() {
             make_tmp_for "$sel_file" ztmp || { txn_abort_quiet; return 1; }
             cp "$sel_file" "$ztmp" || { txn_abort_quiet; return 1; }
             # Replace any existing A line for this host, then append fresh.
-            grep -vE "^[[:space:]]*${new_host}[[:space:]]+IN[[:space:]]+A[[:space:]]+${new_ip}[[:space:]]*$" "$ztmp" > "${ztmp}.new" 2>/dev/null || cp "$ztmp" "${ztmp}.new"
+            grep -vE "^[[:space:]]*${new_host_esc}[[:space:]]+IN[[:space:]]+A[[:space:]]+${new_ip}[[:space:]]*$" "$ztmp" > "${ztmp}.new" 2>/dev/null || cp "$ztmp" "${ztmp}.new"
             echo "${new_host}    IN      A       ${new_ip}" >> "${ztmp}.new"
             mv -f "${ztmp}.new" "$ztmp" 2>/dev/null || true
             if command -v named-checkzone &> /dev/null; then
@@ -2595,17 +2731,18 @@ manage_zones_bind9() {
                 return 0
             fi
             txn_begin
-            local del_host=""
-            if ! prompt_validated "  Hostname label to remove (or 'c' to cancel): " del_host \
-                    is_valid_hostname_label "Invalid hostname label (letters/digits/hyphens only)."; then
+            local del_host="" del_host_esc=""
+            if ! prompt_validated "  Record owner to remove (e.g. web-01, *, @, _dmarc; or 'c' to cancel): " del_host \
+                    is_valid_record_owner "Invalid owner. Allowed: hostname, '*' wildcard, '@' apex, _service label, or dotted multi-label; no spaces/quotes/semicolons."; then
                 txn_abort_quiet
                 return 0
             fi
+            del_host_esc="$(_ere_escape "$del_host")"
             backup_file "$sel_file"
             local ztmp2=""
             make_tmp_for "$sel_file" ztmp2 || { txn_abort_quiet; return 1; }
             cp "$sel_file" "$ztmp2" || { txn_abort_quiet; return 1; }
-            grep -vE "^[[:space:]]*${del_host}[[:space:]]+IN[[:space:]]+A[[:space:]]+" "$ztmp2" > "${ztmp2}.del" 2>/dev/null || cp "$ztmp2" "${ztmp2}.del"
+            grep -vE "^[[:space:]]*${del_host_esc}[[:space:]]+IN[[:space:]]+A[[:space:]]+" "$ztmp2" > "${ztmp2}.del" 2>/dev/null || cp "$ztmp2" "${ztmp2}.del"
             if cmp -s "$ztmp2" "${ztmp2}.del"; then
                 log_warn "No A record for '${del_host}' found in ${sel_zone}; nothing removed."
                 txn_abort_quiet
@@ -2702,8 +2839,8 @@ manage_zones_bind9() {
                 8) rtype="TXT";   rprompt="TXT text";            rvalidator="is_valid_txt_rdata"; rerr="Invalid TXT text (non-empty, no internal double-quotes)." ;;
                 9) rtype="SRV";   rprompt="SRV value (priority weight port target)"; rvalidator="is_valid_srv_rdata"; rerr="Invalid SRV value (expected '<priority> <weight> <port> <target>')." ;;
             esac
-            local _host_validator="is_valid_hostname_label" _host_err="Invalid hostname label (letters/digits/hyphens only)."
-            local _host_prompt="  Hostname label (e.g. web-01, or 'c' to cancel): "
+            local _host_validator="is_valid_record_owner" _host_err="Invalid record owner. Allowed: hostname, '*' wildcard, '@' apex, _service label (_dmarc/_domainkey), or dotted multi-label; no spaces/quotes/semicolons."
+            local _host_prompt="  Record owner (e.g. web-01, *, @, _dmarc, default._domainkey; or 'c' to cancel): "
             if [ "$rtype" = "SRV" ]; then
                 _host_validator="is_valid_srv_owner"
                 _host_err="Invalid SRV owner (e.g. _sip._tcp)."
@@ -2714,14 +2851,18 @@ manage_zones_bind9() {
                 txn_abort_quiet
                 return 0
             fi
+            # Escape the owner for literal use in the exclusivity greps
+            # (wildcard "*" / dotted service names are regex metacharacters).
+            local rhost_esc=""
+            rhost_esc="$(_ere_escape "$rhost")"
             # CNAME exclusivity: a name with other data cannot also be a CNAME
             # (and vice versa). Warn early; named-checkzone is the backstop.
-            if [ "$rtype" = "CNAME" ] && grep -qE "^[[:space:]]*${rhost}[[:space:]]+IN[[:space:]]+(A|AAAA|MX|TXT|SRV)[[:space:]]+" "$sel_file" 2>/dev/null; then
+            if [ "$rtype" = "CNAME" ] && grep -qE "^[[:space:]]*${rhost_esc}[[:space:]]+IN[[:space:]]+(A|AAAA|MX|TXT|SRV)[[:space:]]+" "$sel_file" 2>/dev/null; then
                 log_warn "'${rhost}' already has other record types; a CNAME cannot coexist with them."
                 txn_abort_quiet
                 return 0
             fi
-            if [ "$rtype" != "CNAME" ] && grep -qE "^[[:space:]]*${rhost}[[:space:]]+IN[[:space:]]+CNAME[[:space:]]+" "$sel_file" 2>/dev/null; then
+            if [ "$rtype" != "CNAME" ] && grep -qE "^[[:space:]]*${rhost_esc}[[:space:]]+IN[[:space:]]+CNAME[[:space:]]+" "$sel_file" 2>/dev/null; then
                 log_warn "'${rhost}' is a CNAME alias; remove it before adding ${rtype} records."
                 txn_abort_quiet
                 return 0
@@ -2785,8 +2926,8 @@ manage_zones_bind9() {
                     return 1
                     ;;
             esac
-            if ! prompt_validated "  Hostname label to remove ${gtype} from (or 'c' to cancel): " gname \
-                    is_valid_hostname_label "Invalid hostname label (letters/digits/hyphens only)."; then
+            if ! prompt_validated "  Record owner to remove ${gtype} from (e.g. web-01, *, @, _dmarc; or 'c' to cancel): " gname \
+                    is_valid_record_owner "Invalid owner. Allowed: hostname, '*' wildcard, '@' apex, _service label, or dotted multi-label; no spaces/quotes/semicolons."; then
                 txn_abort_quiet
                 return 0
             fi
