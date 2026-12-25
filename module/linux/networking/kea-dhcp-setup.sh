@@ -56,6 +56,9 @@ KEA_SVC=""
 KEA6_PKG=""
 KEA6_SVC=""
 KEA_GROUP="root"
+KEA_USER="root"
+KEA6_GROUP="root"
+KEA6_USER="root"
 
 # ----------------------------- Helper Functions -------------------------------
 
@@ -657,19 +660,56 @@ mutation_mark_changed() {
     return 1
 }
 
+# Kea daemons run unprivileged (Debian: User=_kea, RHEL/SUSE: User=kea), so the
+# config directory must be traversable and the config group-readable by that user.
+# Always (re)assert this: a pre-existing directory with wrong owner/mode is the
+# most common reason kea-dhcp4/6 die with "Permission denied" on startup.
+ensure_kea_config_dir() {
+    local dir="$1" group="${2:-$KEA_GROUP}" mode="750"
+    mkdir -p -- "$dir" || return 1
+    # Shared /etc/kea for both daemons: if their groups ever differ, keep the
+    # directory traversable (o+x, no listing) so neither daemon is locked out;
+    # the config files themselves stay 640 root:<daemon-group>.
+    if [[ "$KEA_GROUP" != "$KEA6_GROUP" ]]; then
+        mode="751"
+    fi
+    chown "root:${group}" -- "$dir" || {
+        log_error "Failed to set owner root:${group} on config directory ${dir}."
+        return 1
+    }
+    chmod "$mode" -- "$dir" || {
+        log_error "Failed to set permissions (${mode}) on config directory ${dir}."
+        return 1
+    }
+    return 0
+}
+
+# Verify the (unprivileged) Kea daemon user can actually read the config.
+# 'kea-dhcp4 -t' run as root passes even for root:root 0600 files, masking this.
+verify_daemon_can_read_config() {
+    local file="$1" user="$2"
+    [ -n "$user" ] && [[ "$user" != "root" ]] || return 0
+    id "$user" >/dev/null 2>&1 || {
+        log_error "Kea service user '${user}' does not exist; install the Kea package first."
+        return 1
+    }
+    if command -v runuser >/dev/null 2>&1; then
+        runuser -u "$user" -- test -r "$file" 2>/dev/null || {
+            log_error "Kea user '${user}' cannot read ${file} (check owner/mode and parent directory)."
+            return 1
+        }
+    fi
+    return 0
+}
+
 make_candidate_file() {
-    local target="$1" result_var="$2" dir tmp dir_existed=0
+    local target="$1" result_var="$2" dir tmp
     dir=$(dirname "$target")
     if [ -L "$dir" ]; then
         log_error "Refusing to stage file inside symlink directory: $dir"
         return 1
     fi
-    [ -d "$dir" ] && dir_existed=1
-    mkdir -p -- "$dir" || return 1
-    if (( dir_existed == 0 )); then
-        chmod 750 -- "$dir" 2>/dev/null || true
-        chown "root:${KEA_GROUP}" -- "$dir" 2>/dev/null || true
-    fi
+    ensure_kea_config_dir "$dir" || return 1
     tmp=$(umask 077 && mktemp "${dir}/.kea-setup.XXXXXX") || return 1
     chmod 600 -- "$tmp" || { rm -f -- "$tmp"; return 1; }
     mutation_register_candidate "$tmp"
@@ -678,24 +718,34 @@ make_candidate_file() {
 
 install_candidate_file() {
     local candidate="$1" target="$2" mark_changed="${3:-1}"
+    local daemon_user="$KEA_USER" daemon_group="$KEA_GROUP"
+    if [[ "$target" == "$KEA6_CONF" ]]; then
+        daemon_user="$KEA6_USER"
+        daemon_group="$KEA6_GROUP"
+    fi
     if [ -L "$target" ]; then
         log_error "Refusing to overwrite symlink target: $target"
         return 1
     fi
-    if [ -f "$target" ]; then
-        chmod --reference="$target" -- "$candidate" 2>/dev/null || chmod 640 -- "$candidate" || return 1
-        chown --reference="$target" -- "$candidate" 2>/dev/null || chown "root:${KEA_GROUP}" -- "$candidate" 2>/dev/null || true
-    else
-        chmod 640 -- "$candidate" || return 1
-        chown "root:${KEA_GROUP}" -- "$candidate" 2>/dev/null || true
-    fi
+    ensure_kea_config_dir "$(dirname "$target")" "$daemon_group" || return 1
+    # Never copy owner/mode from the previous file (--reference): if it was
+    # root:root 0600 the daemon (e.g. _kea) could not read the new config.
+    # Installed config is always root:<daemon-group> 0640, and chown failures
+    # (e.g. group does not exist) must abort instead of installing unreadable.
+    chmod 640 -- "$candidate" || return 1
+    chown "root:${daemon_group}" -- "$candidate" || {
+        log_error "Failed to set group ${daemon_group} on ${candidate}; aborting install."
+        return 1
+    }
     # Enforce least-privilege ceiling: never allow world access or group/other write on config
     chmod go-w,o-rwx -- "$candidate" || return 1
     mv -f -- "$candidate" "$target" || return 1
     mutation_unregister_candidate "$candidate"
+    # Mark changed before verifying, so a failed check triggers TX rollback.
     if [[ "$mark_changed" == "1" ]]; then
         mutation_mark_changed "$target" || true
     fi
+    verify_daemon_can_read_config "$target" "$daemon_user" || return 1
     return 0
 }
 
@@ -1036,12 +1086,58 @@ detect_environment() {
     detect_kea_service_and_owner
 }
 
+# Resolve the user/group a Kea unit actually runs as. The unit is authoritative:
+# Debian sets User=_kea (no Group=, so the user's primary group applies), RHEL/
+# SUSE set User=kea. Falling back to group-only detection (or silently to
+# root:root) made configs and lease dirs unreadable/unwritable by the daemon.
+# $4 = 1 if the unit file exists, 0 if the package is not installed yet.
+resolve_kea_service_owner() {
+    local svc="$1" user_var="$2" group_var="$3" unit_found="${4:-0}"
+    local svc_user="" svc_group="" resolved_user="" resolved_group="" cand
+    if (( unit_found == 1 )) && command -v systemctl >/dev/null 2>&1; then
+        svc_user=$(trim_ws "$(systemctl show "$svc" -p User --value 2>/dev/null || true)")
+        svc_group=$(trim_ws "$(systemctl show "$svc" -p Group --value 2>/dev/null || true)")
+    fi
+    if [ -n "$svc_user" ]; then
+        resolved_user="$svc_user"
+    elif (( unit_found == 1 )); then
+        resolved_user="root"
+    else
+        for cand in _kea kea; do
+            if getent passwd "$cand" >/dev/null 2>&1; then
+                resolved_user="$cand"
+                break
+            fi
+        done
+        if [ -z "$resolved_user" ]; then
+            # Not installed yet: keep the expected name; detection re-runs
+            # after install, and ownership helpers hard-fail before then.
+            if [[ "$DISTRO_FAMILY" == "debian" ]]; then
+                resolved_user="_kea"
+            else
+                resolved_user="kea"
+            fi
+        fi
+    fi
+    if [ -n "$svc_group" ]; then
+        resolved_group="$svc_group"
+    elif [[ "$resolved_user" != "root" ]]; then
+        resolved_group=$(id -gn "$resolved_user" 2>/dev/null || true)
+    fi
+    [ -n "$resolved_group" ] || resolved_group="root"
+    printf -v "$user_var" '%s' "$resolved_user"
+    printf -v "$group_var" '%s' "$resolved_group"
+}
+
 detect_kea_service_and_owner() {
+    local kea4_found=0 kea6_found=0
     if command -v systemctl >/dev/null 2>&1; then
         if systemctl list-unit-files --type=service 2>/dev/null | grep -q '^kea-dhcp4-server\.service'; then
             KEA_SVC="kea-dhcp4-server"
+            kea4_found=1
         elif systemctl list-unit-files --type=service 2>/dev/null | grep -q '^kea-dhcp4\.service'; then
             KEA_SVC="kea-dhcp4"
+            kea4_found=1
         fi
     fi
 
@@ -1057,8 +1153,10 @@ detect_kea_service_and_owner() {
     if command -v systemctl >/dev/null 2>&1; then
         if systemctl list-unit-files --type=service 2>/dev/null | grep -q '^kea-dhcp6-server\.service'; then
             KEA6_SVC="kea-dhcp6-server"
+            kea6_found=1
         elif systemctl list-unit-files --type=service 2>/dev/null | grep -q '^kea-dhcp6\.service'; then
             KEA6_SVC="kea-dhcp6"
+            kea6_found=1
         fi
     fi
 
@@ -1070,13 +1168,8 @@ detect_kea_service_and_owner() {
         fi
     fi
 
-    if getent group _kea >/dev/null 2>&1; then
-        KEA_GROUP="_kea"
-    elif getent group kea >/dev/null 2>&1; then
-        KEA_GROUP="kea"
-    else
-        KEA_GROUP="root"
-    fi
+    resolve_kea_service_owner "$KEA_SVC" KEA_USER KEA_GROUP "$kea4_found"
+    resolve_kea_service_owner "$KEA6_SVC" KEA6_USER KEA6_GROUP "$kea6_found"
 }
 
 install_dependencies() {
@@ -1277,6 +1370,10 @@ validate_kea_config() {
             printf '    %s\n' "$(sanitize_terminal_text "$err_line")" >&2
         done <<< "$err_out"
         return 1
+    fi
+    # Validating the installed file as root masks daemon permission failures.
+    if [[ "$candidate" == "$KEA_CONF" ]]; then
+        verify_daemon_can_read_config "$candidate" "$KEA_USER" || return 1
     fi
     return 0
 }
@@ -1762,42 +1859,77 @@ restart_kea_service() {
 
 # ----------------------------- Transactional Actions --------------------------
 
-prepare_lease_dir() {
-    local lease_dir dir_mode="750"
-    lease_dir=$(dirname "$LEASE_FILE")
+# The daemon (e.g. _kea) must own its state directory (systemd StateDirectory=)
+# and be able to write the existing lease file and its lock file. Merely fixing
+# modes left root-owned lease files untouched, so kea-dhcp4/6 died on startup
+# with "Unable to open lease file ... Permission denied" (also breaking kea-lfc).
+prepare_lease_dir_for() {
+    local lease_file="$1" daemon_user="$2" daemon_group="$3"
+    local lease_dir dir_mode="770"
+    lease_dir=$(dirname "$lease_file")
     if [ -L "$lease_dir" ]; then
         log_error "Security error: lease directory cannot be a symlink ($lease_dir)."
         return 1
     fi
-    if [ -L "$LEASE_FILE" ]; then
-        log_error "Security error: lease file cannot be a symlink ($LEASE_FILE)."
+    if [ -L "$lease_file" ]; then
+        log_error "Security error: lease file cannot be a symlink ($lease_file)."
         return 1
     fi
     mkdir -p -- "$lease_dir" || return 1
-    if [[ "$KEA_GROUP" != "root" ]]; then
-        dir_mode="770"
-    fi
-    chown "root:${KEA_GROUP}" -- "$lease_dir" 2>/dev/null || true
+    [[ "$daemon_user" == "root" ]] && dir_mode="750"
+    chown "${daemon_user}:${daemon_group}" -- "$lease_dir" || {
+        log_error "Failed to set owner ${daemon_user}:${daemon_group} on lease directory: $lease_dir"
+        return 1
+    }
     chmod "$dir_mode" -- "$lease_dir" || {
         log_error "Failed to set permissions ($dir_mode) on lease directory: $lease_dir"
         return 1
     }
-    if [ -f "$LEASE_FILE" ]; then
-        chmod o-rwx -- "$LEASE_FILE" 2>/dev/null || true
+    if [ -e "$lease_file" ]; then
+        chown "${daemon_user}:${daemon_group}" -- "$lease_file" || {
+            log_error "Failed to set owner ${daemon_user}:${daemon_group} on lease file: $lease_file"
+            return 1
+        }
+        chmod 660 -- "$lease_file" || {
+            log_error "Failed to set permissions (660) on lease file: $lease_file"
+            return 1
+        }
+    fi
+    if [ -e "${lease_file}.lock" ] && [ ! -L "${lease_file}.lock" ]; then
+        chown "${daemon_user}:${daemon_group}" -- "${lease_file}.lock" || {
+            log_error "Failed to set owner ${daemon_user}:${daemon_group} on lease lock file: ${lease_file}.lock"
+            return 1
+        }
     fi
     return 0
 }
 
+prepare_lease_dir() {
+    prepare_lease_dir_for "$LEASE_FILE" "$KEA_USER" "$KEA_GROUP"
+}
+
 commit_candidate_tx() {
     local candidate="$1" success_msg="$2"
+    # Stage with the daemon's final owner/mode so it can be validated as that
+    # user (root-run 'kea-dhcp4 -t' would pass even if _kea cannot read it).
+    chmod 640 -- "$candidate" || return 1
+    chown "root:${KEA_GROUP}" -- "$candidate" || {
+        log_error "Failed to set group ${KEA_GROUP} on ${candidate}; aborting."
+        return 1
+    }
     log_info "Validating updated configuration with kea-dhcp4 -t..."
     validate_kea_config "$candidate" || return 1
+    verify_daemon_can_read_config "$candidate" "$KEA_USER" || return 1
     log_success "Configuration syntax is valid."
 
     install_candidate_file "$candidate" "$KEA_CONF" 1 || {
         log_error "Failed to atomically install $KEA_CONF."
         return 1
     }
+
+    # Every commit path (add/edit/delete/reservation/interface/rollback) must
+    # leave the lease dir/file writable by the daemon before restarting it.
+    prepare_lease_dir || return 1
 
     log_info "Restarting service $KEA_SVC..."
     if ! restart_kea_service; then
@@ -2164,7 +2296,11 @@ select_subnet_id() {
     print_subnets_table || return 1
     echo ""
 
-    local clean_tmp target_id
+    # Internal name must NOT match callers' variables (e.g. their local
+    # 'target_id'): bash dynamic scoping makes 'printf -v "$result_var"'
+    # assign to the nearest visible variable of that name, which would be
+    # this function's local and leave the caller's variable empty.
+    local clean_tmp __sel_target_id
     clean_tmp=$(make_temp_file) || return 1
     if ! normalize_kea_json "$KEA_CONF" "$clean_tmp"; then
         rm -f "$clean_tmp"
@@ -2172,19 +2308,19 @@ select_subnet_id() {
     fi
 
     while true; do
-        safe_read -p "  ${prompt_text}" target_id
-        if is_cancel "$target_id"; then
+        safe_read -p "  ${prompt_text}" __sel_target_id
+        if is_cancel "$__sel_target_id"; then
             rm -f "$clean_tmp"
             log_warn "Cancelled."
             return 1
         fi
-        if [[ "$target_id" =~ ^[0-9]+$ ]] && \
-           jq -e --argjson id "$target_id" 'any(.Dhcp4.subnet4[]?; .id == $id)' "$clean_tmp" >/dev/null 2>&1; then
+        if [[ "$__sel_target_id" =~ ^[0-9]+$ ]] && \
+           jq -e --argjson id "$__sel_target_id" 'any(.Dhcp4.subnet4[]?; .id == $id)' "$clean_tmp" >/dev/null 2>&1; then
             rm -f "$clean_tmp"
-            printf -v "$result_var" '%s' "$target_id"
+            printf -v "$result_var" '%s' "$__sel_target_id"
             return 0
         fi
-        log_error "Subnet ID '$target_id' not found."
+        log_error "Subnet ID '$__sel_target_id' not found."
     done
 }
 
@@ -2402,6 +2538,11 @@ prompt_edit_subnet() {
     cur_max_lt=$(jq -r --argjson id "$target_id" '(.Dhcp4["max-valid-lifetime"] // 7200) as $g | .Dhcp4.subnet4[] | select(.id == $id) | (.["max-valid-lifetime"] // $g)' "$clean_tmp")
     cur_auth=$(jq -r --argjson id "$target_id" '(.Dhcp4.authoritative // true) as $g | .Dhcp4.subnet4[] | select(.id == $id) | (if has("authoritative") then .authoritative else $g end)' "$clean_tmp")
     rm -f "$clean_tmp"
+
+    if ! [[ "$target_id" =~ ^[0-9]+$ ]] || [ -z "$cur_cidr" ]; then
+        log_error "Could not load Subnet ID '${target_id}' from ${KEA_CONF}; aborting edit."
+        return 1
+    fi
 
     local cur_net="${cur_cidr%/*}" cur_prefix="${cur_cidr#*/}"
     local cur_start="" cur_end=""
@@ -3755,7 +3896,7 @@ debug_and_validate() {
     print_separator
 
     log_info "OS       : $DISTRO_NAME (Family: $DISTRO_FAMILY, PkgMgr: $PKG_MGR)"
-    log_info "Service  : $KEA_SVC (Group: $KEA_GROUP)"
+    log_info "Service  : $KEA_SVC (User: $KEA_USER, Group: $KEA_GROUP)"
     log_info "Config   : $KEA_CONF"
 
     if [ -f "$KEA_CONF" ]; then
@@ -3800,6 +3941,15 @@ debug_and_validate() {
             log_warn "Lease directory ($lease_dir) is world-accessible (mode $lease_mode); recommended: 770 or 750."
         else
             log_success "LeaseDir : ${lease_dir} (mode ${lease_mode:-unknown})"
+        fi
+    fi
+    if [ -f "$LEASE_FILE" ]; then
+        local lease_owner
+        lease_owner=$(stat -c '%U:%G' -- "$LEASE_FILE" 2>/dev/null || echo "unknown")
+        if [[ "$lease_owner" != "${KEA_USER}:${KEA_GROUP}" ]]; then
+            log_warn "LeaseFile: ${LEASE_FILE} owned by ${lease_owner}; expected ${KEA_USER}:${KEA_GROUP} (daemon cannot write it)."
+        else
+            log_success "LeaseFile: ${LEASE_FILE} (owner ${lease_owner})"
         fi
     fi
     if [ -d "$BACKUP_DIR" ]; then
@@ -4848,6 +4998,41 @@ validate_ipv6_subnet() {
     return 0
 }
 
+# Human-readable reason(s) a CIDR failed validate_ipv6_subnet (empty if valid).
+# e.g. a link-local host address like fe80::1:2:3:4/64 fails twice: it is not
+# the aligned network address, and fe80::/10 cannot be assigned to clients.
+ipv6_cidr_rejection_reason() {
+    local cidr="$1" net pre exp masked scope reason=""
+    if [[ "$cidr" != */* ]]; then
+        printf '%s' "missing prefix length (use CIDR format, e.g. fd00:10::/64)"
+        return 0
+    fi
+    net="${cidr%/*}"
+    pre="${cidr#*/}"
+    if ! [[ "$pre" =~ ^[0-9]+$ ]] || (( 10#$pre < 16 || 10#$pre > 126 )); then
+        reason="prefix length /${pre} out of range (/16 through /126)"
+    fi
+    exp=$(expand_ipv6 "$net" 2>/dev/null) || {
+        printf '%s' "${reason:+$reason; }'${net}' is not a valid IPv6 address"
+        return 0
+    }
+    if [[ "$pre" =~ ^[0-9]+$ ]] && (( 10#$pre <= 128 )); then
+        masked=$(ipv6_apply_mask "$exp" "$pre" 2>/dev/null) || masked=""
+        if [ -n "$masked" ] && [[ "$exp" != "$masked" ]]; then
+            reason="${reason:+$reason; }'${net}' is a host address, not the /${pre} network address (${masked}/${pre})"
+        fi
+    fi
+    if ! is_safe_dhcpv6_unicast "$exp"; then
+        scope=$(classify_ipv6_scope "$exp")
+        if [[ "$scope" == "link-local" ]]; then
+            reason="${reason:+$reason; }link-local fe80::/10 is transport only (where DHCPv6 messages come from) and cannot be assigned to clients; use a global/ULA subnet, e.g. fd00:10::/64"
+        else
+            reason="${reason:+$reason; }address scope '${scope}' cannot be assigned by DHCPv6; use a global/ULA prefix, e.g. fd00:10::/64"
+        fi
+    fi
+    printf '%s' "$reason"
+}
+
 # Exact 128-bit overlap check between two IPv6 CIDRs (0 = overlap, 1 = disjoint)
 ipv6_cidrs_overlap() {
     local LC_ALL=C
@@ -4987,6 +5172,11 @@ interface_has_ipv6_link_local() {
     ip -6 -o addr show dev "$iface" scope link 2>/dev/null | grep -qi 'inet6 fe80:'
 }
 
+interface_has_global_ipv6() {
+    local iface="$1"
+    [ -n "$(ip -6 -o addr show dev "$iface" scope global 2>/dev/null)" ]
+}
+
 interface_has_ipv6_in_subnet() {
     local LC_ALL=C
     local iface="$1" cidr="$2"
@@ -5098,6 +5288,9 @@ validate_kea6_config() {
             printf '    %s\n' "$(sanitize_terminal_text "$err_line")" >&2
         done <<< "$err_out"
         return 1
+    fi
+    if [[ "$candidate" == "$KEA6_CONF" ]]; then
+        verify_daemon_can_read_config "$candidate" "$KEA6_USER" || return 1
     fi
     return 0
 }
@@ -5458,18 +5651,7 @@ restart_kea6_service() {
 }
 
 prepare_lease6_dir() {
-    local lease_dir dir_mode="750"
-    lease_dir=$(dirname "$LEASE6_FILE")
-    if [ -L "$lease_dir" ] || [ -L "$LEASE6_FILE" ]; then
-        log_error "Security error: DHCPv6 lease path or parent cannot be a symlink."
-        return 1
-    fi
-    mkdir -p -- "$lease_dir" || return 1
-    [[ "$KEA_GROUP" != "root" ]] && dir_mode="770"
-    chown "root:${KEA_GROUP}" -- "$lease_dir" 2>/dev/null || true
-    chmod "$dir_mode" -- "$lease_dir" || return 1
-    [ -f "$LEASE6_FILE" ] && chmod o-rwx -- "$LEASE6_FILE" 2>/dev/null || true
-    return 0
+    prepare_lease_dir_for "$LEASE6_FILE" "$KEA6_USER" "$KEA6_GROUP"
 }
 
 snapshot_existing_kea6_conf() {
@@ -5490,14 +5672,22 @@ snapshot_existing_kea6_conf() {
 
 commit_candidate6_tx() {
     local candidate="$1" success_msg="$2"
+    chmod 640 -- "$candidate" || return 1
+    chown "root:${KEA6_GROUP}" -- "$candidate" || {
+        log_error "Failed to set group ${KEA6_GROUP} on ${candidate}; aborting."
+        return 1
+    }
     log_info "Validating updated DHCPv6 configuration with kea-dhcp6 -t..."
     validate_kea6_config "$candidate" || return 1
+    verify_daemon_can_read_config "$candidate" "$KEA6_USER" || return 1
     log_success "DHCPv6 configuration syntax is valid."
 
     install_candidate_file "$candidate" "$KEA6_CONF" 1 || {
         log_error "Failed to atomically install $KEA6_CONF."
         return 1
     }
+
+    prepare_lease6_dir || return 1
 
     log_info "Restarting service $KEA6_SVC..."
     if ! restart_kea6_service; then
@@ -5744,22 +5934,23 @@ select_subnet6_id() {
     print_subnets6_table || return 1
     echo ""
 
-    local clean_tmp target_id
+    # See select_subnet_id: internal name must not collide with caller locals.
+    local clean_tmp __sel_target_id
     clean_tmp=$(make_temp_file) || return 1
     normalize_kea_json "$KEA6_CONF" "$clean_tmp" || { rm -f -- "$clean_tmp"; return 1; }
 
     while true; do
-        safe_read -p "  ${prompt_text}" target_id
-        if is_cancel "$target_id"; then
+        safe_read -p "  ${prompt_text}" __sel_target_id
+        if is_cancel "$__sel_target_id"; then
             rm -f -- "$clean_tmp"; log_warn "Cancelled."; return 1
         fi
-        if [[ "$target_id" =~ ^[0-9]+$ ]] && \
-           jq -e --argjson id "$target_id" 'any(.Dhcp6.subnet6[]?; .id == $id)' "$clean_tmp" >/dev/null 2>&1; then
+        if [[ "$__sel_target_id" =~ ^[0-9]+$ ]] && \
+           jq -e --argjson id "$__sel_target_id" 'any(.Dhcp6.subnet6[]?; .id == $id)' "$clean_tmp" >/dev/null 2>&1; then
             rm -f -- "$clean_tmp"
-            printf -v "$result_var" '%s' "$target_id"
+            printf -v "$result_var" '%s' "$__sel_target_id"
             return 0
         fi
-        log_error "Subnet6 ID '$target_id' not found."
+        log_error "Subnet6 ID '$__sel_target_id' not found."
     done
 }
 
@@ -5805,6 +5996,11 @@ prompt_add_subnet6() {
             log_error "Interface '${iface}' has NO IPv6 link-local (fe80::) address. Enable IPv6 on '${iface}' first."
             continue
         fi
+        if ! interface_has_global_ipv6 "$iface"; then
+            log_warn "Interface '${iface}' has no global/ULA IPv6 address, only link-local fe80::."
+            log_warn "The DHCPv6 subnet and pool must be a GUA/ULA prefix (e.g. fd00:10::/64), NOT fe80::/64."
+            log_warn "Assign one first, e.g.: ip -6 addr add fd00:10::1/64 dev ${iface}  (unless serving via a relay)."
+        fi
         break
     done
 
@@ -5814,7 +6010,7 @@ prompt_add_subnet6() {
         is_cancel "$cidr" && { log_warn "Cancelled."; return 0; }
         cidr=$(trim_ws "$cidr")
         if ! validate_ipv6_subnet "$cidr"; then
-            log_error "Invalid IPv6 subnet. Must be aligned GUA/ULA prefix with length /16 through /126."
+            log_error "Invalid IPv6 subnet: $(ipv6_cidr_rejection_reason "$cidr")."
             continue
         fi
         scope=$(classify_ipv6_scope "${cidr%/*}")
@@ -6034,7 +6230,7 @@ prompt_add_reservation6() {
         is_cancel "$res_pd" && { log_warn "Cancelled."; return 0; }
         [ -z "$res_pd" ] && break
         if ! validate_ipv6_subnet "$res_pd"; then
-            log_error "Invalid IPv6 prefix."
+            log_error "Invalid IPv6 prefix: $(ipv6_cidr_rejection_reason "$res_pd")."
             continue
         fi
         check_reservation6_conflicts "$KEA6_CONF" "$subnet_id" "$id_type" "$id_norm" "" "$res_pd" || continue
@@ -6683,7 +6879,7 @@ debug_and_validate_v6() {
     print_separator
 
     log_info "OS        : $DISTRO_NAME (Family: $DISTRO_FAMILY, PkgMgr: $PKG_MGR)"
-    log_info "Service6  : $KEA6_SVC (Group: $KEA_GROUP)"
+    log_info "Service6  : $KEA6_SVC (User: $KEA6_USER, Group: $KEA6_GROUP)"
     log_info "Config6   : $KEA6_CONF"
 
     if [ -f "$KEA6_CONF" ]; then
@@ -6740,6 +6936,15 @@ debug_and_validate_v6() {
             log_warn "LeaseDir6 : ${lease6_dir} (mode ${lease6_mode}) is world-accessible; recommended: 770 or 750."
         else
             log_success "LeaseDir6 : ${lease6_dir} (mode ${lease6_mode:-unknown})"
+        fi
+    fi
+    if [ -f "$LEASE6_FILE" ]; then
+        local lease6_owner
+        lease6_owner=$(stat -c '%U:%G' -- "$LEASE6_FILE" 2>/dev/null || echo "unknown")
+        if [[ "$lease6_owner" != "${KEA6_USER}:${KEA6_GROUP}" ]]; then
+            log_warn "LeaseFile6: ${LEASE6_FILE} owned by ${lease6_owner}; expected ${KEA6_USER}:${KEA6_GROUP} (daemon cannot write it)."
+        else
+            log_success "LeaseFile6: ${LEASE6_FILE} (owner ${lease6_owner})"
         fi
     fi
 
