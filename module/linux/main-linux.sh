@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
 # ==============================================================================
 # LINUX SCRIPT MANAGEMENT TOOL
@@ -11,43 +11,50 @@
 #   * Robust script execution with exit code tracking.
 # ==============================================================================
 
+set -euo pipefail
+
 # ----------------------------- UI Colors & Formatting -------------------------
-CYAN='\033[0;36m'
-BOLD='\033[1m'
-DIM='\033[2m'
-RESET='\033[0m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-BLUE='\033[0;34m'
+CYAN=$'\033[0;36m'
+BOLD=$'\033[1m'
+DIM=$'\033[2m'
+RESET=$'\033[0m'
+GREEN=$'\033[0;32m'
+YELLOW=$'\033[1;33m'
+RED=$'\033[0;31m'
+BLUE=$'\033[0;34m'
 
 print_banner() {
-    echo -e "${CYAN}${BOLD}╔═══════════════════════════════════════════════════════════════════╗${RESET}"
-    echo -e "${CYAN}${BOLD}║              LINUX SCRIPT MANAGEMENT TOOL                         ║${RESET}"
-    echo -e "${CYAN}${BOLD}╚═══════════════════════════════════════════════════════════════════╝${RESET}"
-    echo ""
+    printf '%s\n' \
+        "${CYAN}${BOLD}╔═══════════════════════════════════════════════════════════════════╗${RESET}" \
+        "${CYAN}${BOLD}║              LINUX SCRIPT MANAGEMENT TOOL                         ║${RESET}" \
+        "${CYAN}${BOLD}╚═══════════════════════════════════════════════════════════════════╝${RESET}" \
+        ""
 }
 
 print_separator() {
-    echo -e "${DIM}─────────────────────────────────────────────────────────────────────${RESET}"
+    printf '%s\n' "${DIM}─────────────────────────────────────────────────────────────────────${RESET}"
 }
 
-log_info()    { echo -e "  ${CYAN}${BOLD}[INFO]${RESET}    $1"; }
-log_success() { echo -e "  ${GREEN}${BOLD}[OK]${RESET}      $1"; }
-log_warn()    { echo -e "  ${YELLOW}${BOLD}[WARN]${RESET}    $1"; }
-log_error()   { echo -e "  ${RED}${BOLD}[ERROR]${RESET}   $1"; }
+log_info()    { printf '  %s%s[INFO]%s    %s\n' "${CYAN}" "${BOLD}" "${RESET}" "$1"; }
+log_success() { printf '  %s%s[OK]%s      %s\n' "${GREEN}" "${BOLD}" "${RESET}" "$1"; }
+log_warn()    { printf '  %s%s[WARN]%s    %s\n' "${YELLOW}" "${BOLD}" "${RESET}" "$1"; }
+log_error()   { printf '  %s%s[ERROR]%s   %s\n' "${RED}" "${BOLD}" "${RESET}" "$1"; }
+
+clear_screen() {
+    clear 2>/dev/null || true
+}
 
 # ----------------------------- Safety & Path Resolution -----------------------
 
 check_root() {
-    if [ "$EUID" -ne 0 ]; then
-        log_error "This script must be run as root. Use: sudo bash $0"
+    if [[ "$EUID" -ne 0 ]]; then
+        log_error "This script must be run as root. Use: sudo bash \"$0\""
         exit 1
     fi
 }
 
 # Resolve the project root based on this script's location
-# SCRIPT_DIR is /home/yusuf/project/system-setup/module/linux
+# SCRIPT_DIR is .../system-setup/module/linux
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Run a script, supporting both direct siblings and scripts in subdirectories
@@ -56,6 +63,7 @@ run_script() {
     local relative_path="$1"
     local label="$2"
     local full_path="${SCRIPT_DIR}/${relative_path}"
+    local rc=0
 
     if [[ ! -f "$full_path" ]]; then
         log_error "Script not found: ${relative_path}"
@@ -63,75 +71,89 @@ run_script() {
         return 1
     fi
 
-    chmod +x "$full_path"
     log_info "Launching ${label}..."
-    echo ""
-    
+    printf '\n'
+
     # Execute the script. We use bash explicitly to ensure compatibility.
-    bash "$full_path"
-    local rc=$?
-    
-    echo ""
-    if [[ $rc -eq 0 ]]; then
+    # `|| rc=$?` keeps `set -e` from killing the dispatcher on failure.
+    bash "$full_path" || rc=$?
+
+    printf '\n'
+    if [[ "$rc" -eq 0 ]]; then
         log_success "${label} finished successfully (exit 0)."
     else
         log_warn "${label} exited with code ${rc}."
     fi
-    return $rc
+    return "$rc"
 }
 
-# ----------------------------- Main Logic --------------------------------------
+print_menu() {
+    printf '%s\n' "${BOLD}  Available actions:${RESET}"
+
+    # --- System & Networking Modules ---
+    printf '\n  %s%sNetworking%s\n' "${BLUE}" "${BOLD}" "${RESET}"
+    printf '%s\n' \
+        "    1) Hostname Setup" \
+        "    2) Configure Static IP" \
+        "    3) DHCP Setup Wizard (ISC DHCP)" \
+        "    4) Kea DHCPv4/DHCPv6 Setup" \
+        "    5) BIND Internal DNS Setup" \
+        "    6) Enable NAT Gateway" \
+        "    7) WireGuard VPN Setup" \
+        "    8) Configure SSH Server"
+
+    # --- Mail & Certificate Modules ---
+    printf '\n  %s%sMail & Certificates%s\n' "${BLUE}" "${BOLD}" "${RESET}"
+    printf '%s\n' \
+        "    9)  Mail Server Setup (Postfix + Dovecot)" \
+        "    10) Webmail Server Setup (Roundcube)" \
+        "    11) Root CA & Certificates Setup"
+
+    printf '\n%s\n' "    0) Exit"
+    print_separator
+}
+
+# Pause before returning to the menu; EOF (Ctrl-D / closed stdin) exits cleanly.
+pause() {
+    printf '\n'
+    read -r -p "  Press [Enter] to return to the menu..." _ || true
+}
+
+# ----------------------------- Main Logic -------------------------------------
 
 main() {
     check_root
-    clear
-    print_banner
-    print_separator
 
+    local choice=""
     while true; do
-        echo -e "${BOLD}  Available actions:${RESET}"
-        
-        # --- Installer Modules ---
-        echo -e "\n  ${BLUE}${BOLD} Installation${RESET}"
-        echo "    1) Install Browser"
-        echo "    2) Install ZSH"
-        echo "    3) Install Fonts"
-        echo "    4) Setup Webmail Server"
-        
-        # --- Networking Modules ---
-        echo -e "\n  ${BLUE}${BOLD} Networking${RESET}"
-        echo "    5) DHCP Setup Wizard"
-        echo "    6) Enable NAT Gateway"
-        echo "    7) BIND Internal DNS Setup"
-        echo "    8) Configure Static IP"
-        echo "    9) Configure SSH Server"
-        
-        echo ""
-        echo "   0) Exit"
-        print_separator
-
-        read -p "  Enter your choice [0-9]: " choice
-
-        case $choice in
-            1) clear; print_banner; run_script "installer/browser.sh"              "Browser installer"            ;;
-            2) clear; print_banner; run_script "installer/zsh-install.sh"          "ZSH installer"               ;;
-            3) clear; print_banner; run_script "installer/font.sh"                 "Font installer"              ;;
-            4) clear; print_banner; run_script "installer/webmail.sh"              "Webmail setup"               ;;
-            5) clear; print_banner; run_script "networking/dhcp-setup.sh"           "DHCP setup wizard"           ;;
-            6) clear; print_banner; run_script "networking/nat.sh"                  "NAT enabler"                 ;;
-            7) clear; print_banner; run_script "networking/dns-setup.sh"              "Bind (Internal DNS) setup"   ;;
-            8) clear; print_banner; run_script "networking/static-ip-setup.sh"       "Static IP setup"             ;;
-            9) clear; print_banner; run_script "networking/ssh.sh"                  "SSH server setup"             ;;
-            0) clear; echo "Exiting..."; exit 0 ;;
-            *) clear; print_banner; echo -e "${RED}  Invalid choice. Please try again.${RESET}" ;;
-        esac
-
-        echo ""
-        read -p "  Press [Enter] to return to the menu..." _
-        clear
+        clear_screen
         print_banner
         print_separator
+        print_menu
+
+        if ! read -r -p "  Enter your choice [0-11]: " choice; then
+            printf '\nExiting...\n'
+            exit 0
+        fi
+
+        case "$choice" in
+            1)  clear_screen; print_banner; run_script "networking/hostname-setup.sh"  "Hostname setup"              || true ;;
+            2)  clear_screen; print_banner; run_script "networking/static-ip-setup.sh" "Static IP setup"             || true ;;
+            3)  clear_screen; print_banner; run_script "networking/dhcp-setup.sh"      "DHCP setup wizard"           || true ;;
+            4)  clear_screen; print_banner; run_script "networking/kea-dhcp-setup.sh"  "Kea DHCP setup"              || true ;;
+            5)  clear_screen; print_banner; run_script "networking/dns-setup.sh"       "BIND (internal DNS) setup"   || true ;;
+            6)  clear_screen; print_banner; run_script "networking/nat.sh"             "NAT enabler"                 || true ;;
+            7)  clear_screen; print_banner; run_script "networking/wireguard.sh"       "WireGuard setup"             || true ;;
+            8)  clear_screen; print_banner; run_script "networking/ssh.sh"             "SSH server setup"            || true ;;
+            9)  clear_screen; print_banner; run_script "networking/mail.sh"            "Mail server setup"           || true ;;
+            10) clear_screen; print_banner; run_script "networking/webmail.sh"         "Webmail setup"               || true ;;
+            11) clear_screen; print_banner; run_script "networking/root-cert.sh"       "Root CA & certificates setup" || true ;;
+            0)  clear_screen; printf '%s\n' "Exiting..."; exit 0 ;;
+            *)  clear_screen; print_banner; printf '%s\n' "${RED}  Invalid choice. Please try again.${RESET}" ;;
+        esac
+
+        pause
     done
 }
 
-main
+main "$@"
