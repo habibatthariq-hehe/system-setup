@@ -3,8 +3,9 @@
 # firewall.sh - Interactive Linux Firewall & NAT Management CLI
 # Version     : 2.0.0
 # Supported OS: Debian family, Red Hat family, and openSUSE/SUSE family
-# Backends    : iptables (primary rule editor), nftables, firewalld, ufw
+# Backends    : iptables (only rule editor); nftables snapshot/rollback; firewalld/ufw detected-only (block live edits)
 # Scope       : IPv4 rule management (iptables) + snapshot/rollback (iptables/nft)
+# WARNING     : IPv6 is NOT managed; ip6tables policies/rules remain unchanged by this script.
 # Features    : Distro/Init/Backend Auto-Detection, Conflict Management,
 #               Tables & Custom Chains, Guided Interactive Rule Builder,
 #               NAT/DNAT/SNAT/Masquerade/Port Forwarding/REDIRECT,
@@ -15,6 +16,8 @@
 # Requires    : Bash 4.0+, root privileges (sudo) unless using --dry-run
 # ==============================================================================
 
+# Intentionally no -e: interactive menus rely on manual rc handling for expected
+# non-zero results (e.g. iptables -C duplicate probes); mutating call sites check rc.
 set -uo pipefail
 umask 027
 
@@ -63,9 +66,13 @@ fi
 # ------------------------------------------------------------------------------
 # Global Constants & Paths (supports explicit env overrides for testing)
 # ------------------------------------------------------------------------------
-readonly SCRIPT_NAME="$(basename "$0")"
+SCRIPT_NAME="$(basename "$0")"
+readonly SCRIPT_NAME
+SCRIPT_PATH="$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")"
+readonly SCRIPT_PATH
 readonly SCRIPT_VERSION="2.0.0"
 readonly BACKUP_DIR="${FW_BACKUP_DIR:-/etc/firewall-backup}"
+readonly DEADMAN_STATE_FILE="${BACKUP_DIR}/deadman.state"
 readonly AUDIT_LOG_PATH="${FW_AUDIT_LOG:-/var/log/firewall-script.log}"
 readonly MUTATION_LOCK_PATH="${FW_LOCK_PATH:-/run/lock/firewall-script.lock}"
 readonly LOCK_DIR_FALLBACK="${BACKUP_DIR}/.mutation.lock.d"
@@ -95,11 +102,12 @@ ACT_IPTABLES=false
 ACT_NFT=false
 ACT_FIREWALLD=false
 ACT_UFW=false
+HAS_IPTABLES_SERVICE=false
+NATIVE_NFT_TABLES=""
 
 # Interrupt, transaction & lock state
 INTERRUPT_ARMED=0
 INTERRUPT_ARMED_AT=0
-INTERRUPT_FIRST_SIGNAL=""
 TX_ACTIVE=0
 TX_SNAPSHOT=""
 MUTATION_ACTIVE=0
@@ -107,10 +115,14 @@ MUTATION_LOCK_MODE=""
 MUTATION_LOCK_DEPTH=0
 LOG_SYMLINK_WARNED=false
 FLOCK_WARNED=false
+AUDIT_PERMS_SET=false
+DEADMAN_ENABLED=true
+DEADMAN_UNIT=""
 SNAPSHOT_FILES=()
 
 # Shared buffer for guided rule builder arguments (avoids local -n for Bash 4.0-4.2)
 RULE_ARGS=()
+SELECTED_TABLE=""
 
 # ------------------------------------------------------------------------------
 # Sanitization, Audit Logging & Aligned Log Output
@@ -136,7 +148,7 @@ audit_log() {
     [[ "$DRY_RUN" == true ]] && return 0
 
     log_dir="$(dirname "$AUDIT_LOG_PATH")"
-    if [[ -L "$log_dir" || -L "$AUDIT_LOG_PATH" ]]; then
+    if path_has_symlink_component "$AUDIT_LOG_PATH"; then
         if [[ "$LOG_SYMLINK_WARNED" == false ]]; then
             LOG_SYMLINK_WARNED=true
             printf '  %s[WARN]%s    %s\n' "${YELLOW}${BOLD}" "${RESET}" \
@@ -158,8 +170,11 @@ audit_log() {
             "$ts" "$$" "$actor" "${EUID:-unknown}" "$safe_action" "$safe_detail" >> "$AUDIT_LOG_PATH"
     ) 2>/dev/null || return 1
 
-    chmod 600 -- "$AUDIT_LOG_PATH" 2>/dev/null || true
-    chown root:root -- "$AUDIT_LOG_PATH" 2>/dev/null || true
+    if [[ "$AUDIT_PERMS_SET" == false ]]; then
+        chmod 600 -- "$AUDIT_LOG_PATH" 2>/dev/null || true
+        chown root:root -- "$AUDIT_LOG_PATH" 2>/dev/null || true
+        AUDIT_PERMS_SET=true
+    fi
     return 0
 }
 
@@ -225,15 +240,21 @@ validate_safe_abs_path() {
     return 0
 }
 
+path_has_symlink_component() {
+    local _path="$1" _cur
+    [[ -L "$_path" ]] && return 0
+    _cur="$(dirname "$_path")"
+    while [[ -n "$_cur" && "$_cur" != "/" && "$_cur" != "." ]]; do
+        [[ -L "$_cur" ]] && return 0
+        _cur="$(dirname "$_cur")"
+    done
+    return 1
+}
+
 check_path_symlink_safety() {
-    local label="$1" path="$2" parent
-    parent="$(dirname "$path")"
-    if [[ -L "$path" ]]; then
-        log_error "Security error: ${label} cannot be a symlink (${path})."
-        return 1
-    fi
-    if [[ -L "$parent" ]]; then
-        log_error "Security error: parent directory of ${label} cannot be a symlink (${parent})."
+    local label="$1" path="$2"
+    if path_has_symlink_component "$path"; then
+        log_error "Security error: ${label} or an ancestor directory is a symlink (${path})."
         return 1
     fi
     return 0
@@ -357,6 +378,15 @@ print_status_bar() {
 
     printf '%s\n' "  ${DIM}OS:${RESET} ${os_short} (${DISTRO_FAMILY}) ${DIM}| Init:${RESET} ${INIT_SYSTEM} ${DIM}| Mode:${RESET} ${mode_col}${mode_label}${RESET}"
     printf '%s\n' "  ${DIM}Backend:${RESET} ${backend_str} ${DIM}| Persist:${RESET} ${persist_label} ${DIM}| Snap:${RESET} ${snap_label}"
+    local dms_label="${DIM}off${RESET}"
+    if [[ "$DEADMAN_ENABLED" == true ]]; then
+        if deadman_available; then
+            dms_label="${GREEN}ON${RESET}"
+        else
+            dms_label="${YELLOW}ON (unavailable)${RESET}"
+        fi
+    fi
+    printf '%s\n' "  ${DIM}Dead-man:${RESET} ${dms_label} ${DIM}(menu D)${RESET}"
     print_separator
 }
 
@@ -366,7 +396,6 @@ print_status_bar() {
 reset_interrupt_guard() {
     INTERRUPT_ARMED=0
     INTERRUPT_ARMED_AT=0
-    INTERRUPT_FIRST_SIGNAL=""
 }
 
 is_interrupt_armed() {
@@ -391,6 +420,7 @@ tx_end() {
 }
 
 tx_abort_rollback() {
+    dms_disarm || true
     if (( TX_ACTIVE == 1 )) && [[ -n "$TX_SNAPSHOT" && -f "$TX_SNAPSHOT" && ! -L "$TX_SNAPSHOT" ]]; then
         echo ""
         log_warn "Active firewall transaction interrupted; rolling back to $(basename "$TX_SNAPSHOT")..."
@@ -416,19 +446,18 @@ graceful_interrupt_exit() {
     fi
     MUTATION_ACTIVE=0
     mutation_release_lock
-    trap - INT TERM HUP QUIT TSTP EXIT
+    trap - INT TERM HUP QUIT EXIT
     exit "$status"
 }
 
 handle_interrupt_signal() {
     local sig="$1"
-    if [[ "$sig" == "INT" ]] && is_interrupt_armed; then
+    if [[ "$sig" =~ ^(INT|TERM|HUP|QUIT)$ ]] && is_interrupt_armed; then
         graceful_interrupt_exit 130
     fi
 
     INTERRUPT_ARMED=1
     INTERRUPT_ARMED_AT="$SECONDS"
-    INTERRUPT_FIRST_SIGNAL="$sig"
 
     echo ""
     if [[ "$sig" == "INT" ]]; then
@@ -459,7 +488,6 @@ setup_signal_traps() {
     trap 'handle_interrupt_signal TERM' TERM
     trap 'handle_interrupt_signal HUP'  HUP
     trap 'handle_interrupt_signal QUIT' QUIT
-    trap 'handle_interrupt_signal TSTP' TSTP
     trap 'cleanup_on_exit' EXIT
 }
 
@@ -482,23 +510,23 @@ safe_read() {
 
     while true; do
         __sr_rc=0
+        # Print prompt explicitly to stdout: bash 'read -p' suppresses its prompt
+        # when stdin is not a TTY, and stderr prompts vanish in stdout-only
+        # terminal/log captures — both make menus look prompt-less.
+        if [[ -n "$__sr_prompt" ]]; then
+            printf '%s' "$__sr_prompt"
+        fi
         if [[ -n "$__sr_timeout" ]]; then
             __rem=$((__deadline - SECONDS))
             if ((__rem <= 0)); then
                 printf -v "$__sr_var" '%s' ""
                 return 2
             fi
-            if [[ -n "$__sr_prompt" ]]; then
-                read -r -t "$__rem" -p "$__sr_prompt" "$__sr_var" || __sr_rc=$?
-            else
-                read -r -t "$__rem" "$__sr_var" || __sr_rc=$?
-            fi
+            # shellcheck disable=SC2229 # indirect var name
+            read -r -t "$__rem" "$__sr_var" || __sr_rc=$?
         else
-            if [[ -n "$__sr_prompt" ]]; then
-                read -r -p "$__sr_prompt" "$__sr_var" || __sr_rc=$?
-            else
-                read -r "$__sr_var" || __sr_rc=$?
-            fi
+            # shellcheck disable=SC2229 # indirect var name
+            read -r "$__sr_var" || __sr_rc=$?
         fi
 
         if (( __sr_rc == 0 )); then
@@ -613,7 +641,7 @@ with_mutation_lock() {
 
     local lock_dir _prev_umask action_rc=0
     lock_dir="$(dirname "$MUTATION_LOCK_PATH")"
-    if [[ -L "$lock_dir" || -L "$MUTATION_LOCK_PATH" ]]; then
+    if path_has_symlink_component "$MUTATION_LOCK_PATH"; then
         log_error "Security error: lock path or parent is a symlink (${MUTATION_LOCK_PATH})."
         return 1
     fi
@@ -643,8 +671,18 @@ with_mutation_lock() {
             log_warn "'flock' unavailable; using fallback directory lock."
         fi
         if ! mkdir -- "$LOCK_DIR_FALLBACK" 2>/dev/null; then
-            log_error "Another firewall mutation holds the lock (${LOCK_DIR_FALLBACK})."
-            return 1
+            local _lock_pid=""
+            [[ -r "${LOCK_DIR_FALLBACK}/pid" ]] && _lock_pid="$(cat "${LOCK_DIR_FALLBACK}/pid" 2>/dev/null || true)"
+            _lock_pid="${_lock_pid//[[:space:]]/}"
+            if [[ "$_lock_pid" =~ ^[0-9]+$ ]] && ! kill -0 "$_lock_pid" 2>/dev/null; then
+                log_warn "Removing stale fallback lock left by dead pid ${_lock_pid}."
+                rm -f -- "${LOCK_DIR_FALLBACK}/pid" 2>/dev/null || true
+                rmdir -- "$LOCK_DIR_FALLBACK" 2>/dev/null || true
+            fi
+            if ! mkdir -- "$LOCK_DIR_FALLBACK" 2>/dev/null; then
+                log_error "Another firewall mutation holds the lock (${LOCK_DIR_FALLBACK})."
+                return 1
+            fi
         fi
         printf '%s\n' "$$" > "${LOCK_DIR_FALLBACK}/pid" 2>/dev/null || true
         MUTATION_LOCK_MODE="mkdir"
@@ -697,21 +735,19 @@ check_root() {
 init_dirs() {
     [[ "$DRY_RUN" == true ]] && return 0
 
-    if [[ -L "$BACKUP_DIR" ]]; then
-        log_error "Security error: backup directory cannot be a symlink ($BACKUP_DIR)."
-        exit 1
-    fi
-    mkdir -p -m 700 -- "$BACKUP_DIR" || { log_error "Failed to create directory $BACKUP_DIR"; exit 1; }
+    check_path_symlink_safety "BACKUP_DIR" "$BACKUP_DIR" || exit 1
+    mkdir -p -- "$BACKUP_DIR" || { log_error "Failed to create directory $BACKUP_DIR"; exit 1; }
     chmod 700 -- "$BACKUP_DIR" 2>/dev/null || true
     chown root:root -- "$BACKUP_DIR" 2>/dev/null || true
 
     local log_dir
     log_dir="$(dirname "$AUDIT_LOG_PATH")"
-    if [[ ! -L "$log_dir" && ! -L "$AUDIT_LOG_PATH" ]]; then
+    if ! path_has_symlink_component "$AUDIT_LOG_PATH"; then
         mkdir -p -- "$log_dir" 2>/dev/null || true
         (umask 077; touch -- "$AUDIT_LOG_PATH" 2>/dev/null) || true
         chmod 600 -- "$AUDIT_LOG_PATH" 2>/dev/null || true
         chown root:root -- "$AUDIT_LOG_PATH" 2>/dev/null || true
+        AUDIT_PERMS_SET=true
     fi
 }
 
@@ -752,7 +788,10 @@ is_valid_ip_or_cidr() {
         ((10#$o1 <= 255 && 10#$o2 <= 255 && 10#$o3 <= 255 && 10#$o4 <= 255)) || return 1
         return 0
     fi
-    [[ -z "$prefix" && "$ip" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ ]]
+    # Hostname fallback: must contain a letter (rejects malformed numeric IPs like 1.2.3)
+    [[ -z "$prefix" ]] || return 1
+    [[ "$ip" =~ [A-Za-z] ]] || return 1
+    [[ "$ip" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$ ]]
 }
 
 is_valid_single_port() {
@@ -765,6 +804,7 @@ is_valid_port_spec() {
     local spec="$1" part lo hi
     [[ "$spec" == \!* ]] && spec="${spec#!}"
     [[ -z "$spec" ]] && return 1
+    [[ "$spec" == *,* && "$spec" == *:* ]] && return 1
     local IFS=','
     local parts=()
     read -r -a parts <<< "$spec"
@@ -804,7 +844,7 @@ is_valid_ctstate() {
 }
 
 is_valid_rate_limit() {
-    [[ "$1" =~ ^[1-9][0-9]*/(s|sec|second|m|min|minute|h|hour|d|day)$ ]]
+    [[ "$1" =~ ^[1-9][0-9]{0,5}/(s|sec|second|m|min|minute|h|hour|d|day)$ ]]
 }
 
 is_valid_tcp_flags() {
@@ -823,6 +863,7 @@ is_valid_tcp_flags() {
 
 is_valid_to_dest() {
     local val="$1" host port_part lo hi
+    [[ "$val" == \!* ]] && return 1
     if [[ "$val" == *:* ]]; then
         host="${val%%:*}"
         port_part="${val#*:}"
@@ -839,6 +880,93 @@ is_valid_to_dest() {
         return $?
     fi
     is_valid_ip_or_cidr "$val" && [[ "$val" != */* ]]
+}
+
+is_valid_u16() {
+    [[ "$1" =~ ^[0-9]{1,5}$ ]] && ((10#$1 <= 65535))
+}
+
+is_valid_port_range() {
+    local _spec="$1" _lo="" _hi=""
+    if [[ "$_spec" == *-* ]]; then
+        _lo="${_spec%%-*}"
+        _hi="${_spec#*-}"
+        [[ "$_hi" == *-* ]] && return 1
+        is_valid_single_port "$_lo" && is_valid_single_port "$_hi" && ((10#$_lo <= 10#$_hi))
+    else
+        is_valid_single_port "$_spec"
+    fi
+}
+
+is_valid_set_name() {
+    [[ "$1" =~ ^!?[A-Za-z0-9_.-]{1,30}$ ]]
+}
+
+is_valid_set_dirs() {
+    local _spec="$1" _d
+    [[ -n "$_spec" ]] || return 1
+    local _dirs=()
+    local IFS=','
+    read -r -a _dirs <<< "$_spec"
+    ((${#_dirs[@]} >= 1 && ${#_dirs[@]} <= 2)) || return 1
+    for _d in "${_dirs[@]}"; do
+        [[ "$_d" =~ ^(src|dst)$ ]] || return 1
+    done
+    return 0
+}
+
+is_valid_u32_expr() {
+    local _v="$1"
+    [[ -n "$_v" && ${#_v} -le 255 ]] || return 1
+    local _re='^[0-9A-Za-z[:space:]>&|@=+\\/-]+$'
+    [[ "$_v" =~ $_re ]]
+}
+
+is_valid_length_spec() {
+    local _spec="$1" _lo="" _hi=""
+    [[ "$_spec" == ":" ]] && return 1
+    if [[ "$_spec" == *:* ]]; then
+        _lo="${_spec%%:*}"
+        _hi="${_spec#*:}"
+        [[ "$_hi" == *:* ]] && return 1
+        { [[ -z "$_lo" ]] || is_valid_single_port "$_lo"; } && { [[ -z "$_hi" ]] || is_valid_single_port "$_hi"; } || return 1
+        if [[ -n "$_lo" && -n "$_hi" ]]; then
+            ((10#$_lo <= 10#$_hi))
+        fi
+    else
+        is_valid_single_port "$_spec"
+    fi
+}
+
+is_valid_ttl_spec() {
+    local _v="${1#*:}"
+    [[ "$1" =~ ^(eq|gt|lt):[0-9]{1,3}$ ]] && ((10#$_v <= 255))
+}
+
+is_valid_owner_spec() {
+    local _kind="${1%%:*}" _val="${1#*:}"
+    [[ "$1" == *:* ]] || return 1
+    case "$_kind" in
+        uid|gid|cmd) [[ "$_val" =~ ^[A-Za-z0-9_.-]+$ ]] ;;
+        pid|sid) [[ "$_val" =~ ^[0-9]+$ ]] ;;
+        *) return 1 ;;
+    esac
+}
+
+is_valid_log_level() {
+    [[ "$1" =~ ^([0-7]|emerg|alert|crit|err|warning|notice|info|debug)$ ]]
+}
+
+is_valid_log_flags() {
+    local _flag
+    local _flags=()
+    local IFS=','
+    read -r -a _flags <<< "$1"
+    ((${#_flags[@]} >= 1)) || return 1
+    for _flag in "${_flags[@]}"; do
+        [[ "$_flag" =~ ^(tcp-sequence|tcp-options|ip-options|uid)$ ]] || return 1
+    done
+    return 0
 }
 
 # ------------------------------------------------------------------------------
@@ -935,6 +1063,13 @@ detect_environment() {
     fi
 
     detect_iptables_variant
+
+    HAS_IPTABLES_SERVICE=false
+    if [[ "$INIT_SYSTEM" == "systemd" ]] && command -v systemctl >/dev/null 2>&1; then
+        if systemctl list-unit-files --no-pager 2>/dev/null | grep -q '^iptables\.service'; then
+            HAS_IPTABLES_SERVICE=true
+        fi
+    fi
 }
 
 detect_persistence_label() {
@@ -953,7 +1088,7 @@ detect_persistence_label() {
             fi
             ;;
         redhat)
-            if [[ "$INIT_SYSTEM" == "systemd" ]] && systemctl list-unit-files 2>/dev/null | grep -q '^iptables.service'; then
+            if [[ "$HAS_IPTABLES_SERVICE" == true ]]; then
                 printf 'iptables-services'
             elif [[ -f /etc/sysconfig/iptables ]]; then
                 printf '/etc/sysconfig/iptables'
@@ -991,7 +1126,11 @@ detect_firewalls() {
     DETECTED_BACKENDS=()
     HAS_IPTABLES=false; HAS_NFT=false; HAS_FIREWALLD=false; HAS_UFW=false
     ACT_IPTABLES=false; ACT_NFT=false; ACT_FIREWALLD=false; ACT_UFW=false
+    NATIVE_NFT_TABLES=""
+    detect_iptables_variant
 
+    # iptables API (on modern distros an xtables-nft wrapper over the same
+    # nf_tables kernel backend as native nft — not a separate backend).
     if command -v iptables >/dev/null 2>&1; then
         HAS_IPTABLES=true
         local ipt_count=0
@@ -1003,18 +1142,25 @@ detect_firewalls() {
         elif [[ "$ipt_count" =~ ^[0-9]+$ ]] && ((ipt_count > 0)); then
             ACT_IPTABLES=true
         fi
-        [[ "$ACT_IPTABLES" == true ]] && DETECTED_BACKENDS+=("iptables")
     fi
 
+    # Native nftables: classify tables. Compat tables (ip/ip6 filter|nat|…)
+    # are the iptables API's own tables; firewalld/docker-owned tables belong
+    # to those managers. What remains is a standalone native ruleset.
+    local nft_tables="" native_tables=""
     if command -v nft >/dev/null 2>&1; then
         HAS_NFT=true
-        local nft_tables=""
         if (( EUID == 0 )); then
             nft_tables="$(nft list tables 2>/dev/null || true)"
         fi
-        if is_service_active nftables || [[ -n "$nft_tables" ]]; then
+        if [[ -n "$nft_tables" ]]; then
+            native_tables="$(printf '%s\n' "$nft_tables" | grep -Ev '^table (ip|ip6) (filter|nat|mangle|raw|security)$' | grep -Ev '^table [a-z0-9]+ (firewalld|docker)$' || true)"
+            NATIVE_NFT_TABLES="$native_tables"
+        fi
+        if [[ -n "$native_tables" ]]; then
             ACT_NFT=true
-            DETECTED_BACKENDS+=("nftables")
+        elif is_service_active nftables && [[ "$IPTABLES_VARIANT" != "nf_tables" || "$ACT_IPTABLES" != true ]]; then
+            ACT_NFT=true
         fi
     fi
 
@@ -1022,7 +1168,6 @@ detect_firewalls() {
         HAS_FIREWALLD=true
         if is_service_active firewalld; then
             ACT_FIREWALLD=true
-            DETECTED_BACKENDS+=("firewalld")
         fi
     fi
 
@@ -1030,17 +1175,37 @@ detect_firewalls() {
         HAS_UFW=true
         if (( EUID == 0 )) && ufw status 2>/dev/null | grep -qi '^Status: active'; then
             ACT_UFW=true
-            DETECTED_BACKENDS+=("ufw")
+        fi
+    fi
+
+    # Distinct managers only: a frontend's own generated rules must not be
+    # counted again as separate iptables/nftables backends.
+    if [[ "$ACT_FIREWALLD" == true || "$ACT_UFW" == true ]]; then
+        [[ "$ACT_FIREWALLD" == true ]] && DETECTED_BACKENDS+=("firewalld")
+        [[ "$ACT_UFW" == true ]] && DETECTED_BACKENDS+=("ufw")
+        [[ -n "$native_tables" ]] && DETECTED_BACKENDS+=("nftables")
+    else
+        [[ "$ACT_IPTABLES" == true ]] && DETECTED_BACKENDS+=("iptables")
+        [[ -n "$native_tables" ]] && DETECTED_BACKENDS+=("nftables")
+        if [[ "$ACT_NFT" == true && ${#DETECTED_BACKENDS[@]} -eq 0 ]]; then
+            DETECTED_BACKENDS+=("nftables")
         fi
     fi
 
     if [[ -z "$ACTIVE_BACKEND" ]]; then
-        if [[ "$ACT_IPTABLES" == true ]]; then
-            ACTIVE_BACKEND="iptables"
+        if [[ "$ACT_FIREWALLD" == true && "$ACT_UFW" == true ]]; then
+            case "$DISTRO_FAMILY" in
+                debian) ACTIVE_BACKEND="ufw" ;;
+                *) ACTIVE_BACKEND="firewalld" ;;
+            esac
         elif [[ "$ACT_FIREWALLD" == true ]]; then
             ACTIVE_BACKEND="firewalld"
         elif [[ "$ACT_UFW" == true ]]; then
             ACTIVE_BACKEND="ufw"
+        elif [[ -n "$native_tables" ]]; then
+            ACTIVE_BACKEND="nftables"
+        elif [[ "$ACT_IPTABLES" == true ]]; then
+            ACTIVE_BACKEND="iptables"
         elif [[ "$ACT_NFT" == true ]]; then
             ACTIVE_BACKEND="nftables"
         elif [[ "$HAS_IPTABLES" == true ]]; then
@@ -1057,6 +1222,11 @@ detect_firewalls() {
     fi
 }
 
+warn_ipv6_unmanaged() {
+    command -v ip6tables-save >/dev/null 2>&1 || command -v ip6tables >/dev/null 2>&1 || return 0
+    log_warn "IPv6 is NOT managed by this script (IPv4 only); ip6tables rules/policies are unchanged and not captured in snapshots."
+}
+
 show_firewall_status() {
     detect_firewalls
     detect_iptables_variant
@@ -1070,6 +1240,13 @@ show_firewall_status() {
     printf '    %-18s : %s\n' "iptables Variant" "$IPTABLES_VARIANT"
     printf '    %-18s : %s\n' "Persistence" "$(detect_persistence_label)"
     printf '    %-18s : %s\n' "Latest Snapshot" "$(get_latest_snapshot_label)"
+    warn_ipv6_unmanaged
+    if [[ "$ACTIVE_BACKEND" != "iptables" && -n "$ACTIVE_BACKEND" ]]; then
+        log_warn "Rule editing in this script always uses iptables; session backend '${ACTIVE_BACKEND}' does not change the editor."
+    fi
+    if [[ "$ACT_FIREWALLD" == true || "$ACT_UFW" == true ]]; then
+        log_warn "A frontend (firewalld/ufw) is active and owns the ruleset: live iptables edits are blocked (menu 2 to disable it; --dry-run previews; --force overrides)."
+    fi
     if (( EUID != 0 )) && [[ "$DRY_RUN" == true ]]; then
         printf '    %-18s : %sNon-root --dry-run (live rule inspection limited)%s\n' "Privilege Notice" "$YELLOW" "$RESET"
     fi
@@ -1083,7 +1260,14 @@ show_firewall_status() {
         note="-"
         case "$name" in
             iptables)  b_inst="$HAS_IPTABLES";  b_stat="$ACT_IPTABLES";  [[ "$b_inst" == true ]] && note="variant: ${IPTABLES_VARIANT}" ;;
-            nftables)  b_inst="$HAS_NFT";       b_stat="$ACT_NFT" ;;
+            nftables)
+                b_inst="$HAS_NFT"; b_stat="$ACT_NFT"
+                if [[ -n "$NATIVE_NFT_TABLES" ]]; then
+                    note="native tables present"
+                elif [[ "$IPTABLES_VARIANT" == "nf_tables" && "$HAS_NFT" == true ]]; then
+                    note="compat via iptables-nft"
+                fi
+                ;;
             firewalld) b_inst="$HAS_FIREWALLD"; b_stat="$ACT_FIREWALLD" ;;
             ufw)       b_inst="$HAS_UFW";       b_stat="$ACT_UFW" ;;
         esac
@@ -1117,25 +1301,24 @@ disable_conflicting_backends_action() {
         if confirm "Disable conflicting backend '${b}'?"; then
             case "$b" in
                 ufw)
-                    run_cmd ufw disable && log_success "Disabled ufw."
-                    ;;
-                firewalld)
-                    if [[ "$INIT_SYSTEM" == "systemd" ]]; then
-                        run_cmd systemctl stop firewalld
-                        run_cmd systemctl disable firewalld
+                    if run_cmd ufw disable; then
+                        log_success "Disabled ufw."
                     else
-                        run_cmd service firewalld stop
+                        log_error "Failed to disable ufw."
                     fi
-                    log_success "Stopped and disabled firewalld."
                     ;;
-                nftables)
+                firewalld|nftables)
                     if [[ "$INIT_SYSTEM" == "systemd" ]]; then
-                        run_cmd systemctl stop nftables
-                        run_cmd systemctl disable nftables
+                        if run_cmd systemctl stop "$b" && run_cmd systemctl disable "$b"; then
+                            log_success "Stopped and disabled ${b}."
+                        else
+                            log_error "Failed to stop/disable '${b}'."
+                        fi
+                    elif run_cmd service "$b" stop; then
+                        log_success "Stopped ${b} (boot-disable not handled by service fallback)."
                     else
-                        run_cmd service nftables stop
+                        log_error "Failed to stop '${b}'."
                     fi
-                    log_success "Stopped and disabled nftables."
                     ;;
                 iptables)
                     log_warn "iptables is a kernel netfilter interface. Use 'Default Policy, Flush & Clean Reset' to clear rules if needed."
@@ -1155,7 +1338,7 @@ manage_backend_conflicts() {
         show_firewall_status
         echo ""
         print_separator
-        echo "    1) Select primary backend for this session"
+        echo "    1) Select primary backend for this session (must be installed; editing remains iptables)"
         echo "    2) Disable conflicting active backends"
         echo "    0) Back to Main Menu"
         print_separator
@@ -1170,9 +1353,18 @@ manage_backend_conflicts() {
                 echo ""
                 echo "  Available backends: iptables | nftables | firewalld | ufw"
                 if safe_read -p "  Enter backend name (c=cancel): " choice && ! is_cancel "$choice"; then
-                    if [[ "$choice" =~ ^(iptables|nftables|firewalld|ufw)$ ]]; then
+                    local _backend_ok=false
+                    case "$choice" in
+                        iptables)  [[ "$HAS_IPTABLES" == true ]] && _backend_ok=true ;;
+                        nftables)  [[ "$HAS_NFT" == true ]] && _backend_ok=true ;;
+                        firewalld) [[ "$HAS_FIREWALLD" == true ]] && _backend_ok=true ;;
+                        ufw)       [[ "$HAS_UFW" == true ]] && _backend_ok=true ;;
+                    esac
+                    if [[ "$choice" =~ ^(iptables|nftables|firewalld|ufw)$ && "$_backend_ok" == true ]]; then
                         ACTIVE_BACKEND="$choice"
                         log_success "Active session backend set to: $ACTIVE_BACKEND"
+                    elif [[ "$choice" =~ ^(iptables|nftables|firewalld|ufw)$ ]]; then
+                        log_warn "Backend '${choice}' is not installed on this system; selection rejected."
                     else
                         log_warn "Invalid backend name: '$(sanitize_terminal_text "$choice")'."
                     fi
@@ -1221,7 +1413,9 @@ create_snapshot() {
     [[ -z "$label" ]] && label="auto"
 
     local mode="" ext="rules" ts file tmp_file suffix=1 digest
-    if command -v iptables-save >/dev/null 2>&1; then
+    if [[ "$ACTIVE_BACKEND" == "nftables" ]] && command -v nft >/dev/null 2>&1; then
+        mode="nft"; ext="nft"
+    elif command -v iptables-save >/dev/null 2>&1; then
         mode="iptables"; ext="rules"
     elif command -v nft >/dev/null 2>&1; then
         mode="nft"; ext="nft"
@@ -1229,6 +1423,11 @@ create_snapshot() {
         log_warn "Neither iptables-save nor nft is available; snapshot skipped."
         return 1
     fi
+
+    if [[ "$ACTIVE_BACKEND" == "firewalld" || "$ACTIVE_BACKEND" == "ufw" ]]; then
+        log_warn "Snapshot captures kernel iptables/nft rules only; '${ACTIVE_BACKEND}' configuration/state is not captured or restored."
+    fi
+    warn_ipv6_unmanaged
 
     ts="$(date '+%Y%m%d_%H%M%S')"
     file="${BACKUP_DIR}/snapshot_${ts}_${label}.${ext}"
@@ -1242,11 +1441,9 @@ create_snapshot() {
         return 0
     fi
 
-    if [[ -L "$BACKUP_DIR" ]]; then
-        log_error "Security error: backup directory is a symlink ($BACKUP_DIR)."
-        return 1
-    fi
-    mkdir -p -m 700 -- "$BACKUP_DIR" || { log_error "Failed to create $BACKUP_DIR"; return 1; }
+    check_path_symlink_safety "BACKUP_DIR" "$BACKUP_DIR" || return 1
+    mkdir -p -- "$BACKUP_DIR" || { log_error "Failed to create $BACKUP_DIR"; return 1; }
+    chmod 700 -- "$BACKUP_DIR" 2>/dev/null || true
 
     tmp_file="$(umask 077 && mktemp "${BACKUP_DIR}/.snap.XXXXXX")" || { log_error "Failed to create temp snapshot file."; return 1; }
     chmod 600 -- "$tmp_file"
@@ -1286,6 +1483,35 @@ create_snapshot() {
     ln -sfn "$(basename "$file")" "${BACKUP_DIR}/latest.rules"
     log_success "Snapshot saved: $file"
     return 0
+}
+
+create_snapshot_required() {
+    local label="${1:-auto}"
+    if create_snapshot "$label"; then
+        return 0
+    fi
+    if [[ "$FORCE_MODE" == true && "$DRY_RUN" == false ]]; then
+        log_warn "FORCE override: proceeding without a pre-change snapshot ('${label}' could not be created)."
+        return 0
+    fi
+    log_error "Aborting: required pre-change snapshot '${label}' could not be created. Fix the snapshot problem (disk space, iptables-save/nft availability) or re-run with --force to override."
+    return 1
+}
+
+snapshot_latest_path() {
+    readlink -f "${BACKUP_DIR}/latest.rules" 2>/dev/null || true
+}
+
+rollback_to_latest_snapshot() {
+    local snap=""
+    snap="$(readlink -f "${BACKUP_DIR}/latest.rules" 2>/dev/null || true)"
+    if [[ -n "$snap" && -f "$snap" && ! -L "$snap" ]]; then
+        log_warn "Rolling back to latest snapshot: $(basename "$snap")"
+        rollback_snapshot "$snap" "skip_confirm"
+        return $?
+    fi
+    log_error "No valid latest snapshot available for rollback; manual recovery required."
+    return 1
 }
 
 rollback_snapshot() {
@@ -1347,9 +1573,33 @@ rollback_snapshot() {
             fi
         fi
         log_info "Rolling back nftables ruleset from: $(basename "$target")"
-        if run_cmd nft flush ruleset && run_cmd nft -f "$target"; then
+        local safety="" flush_rc=0 load_rc=0
+        if [[ "$DRY_RUN" == false ]]; then
+            safety="$(mktemp "${BACKUP_DIR}/.pre-rollback.XXXXXX" 2>/dev/null || true)"
+            if [[ -n "$safety" ]] && ! nft list ruleset > "$safety" 2>/dev/null; then
+                rm -f -- "$safety"
+                safety=""
+            fi
+        fi
+        run_cmd nft flush ruleset || flush_rc=$?
+        if ((flush_rc == 0)); then
+            run_cmd nft -f "$target" || load_rc=$?
+        fi
+        if ((flush_rc == 0 && load_rc == 0)); then
+            [[ -n "$safety" ]] && rm -f -- "$safety"
             log_success "Rollback applied successfully."
             return 0
+        fi
+        if ((flush_rc == 0 && load_rc != 0)) && [[ -n "$safety" && -s "$safety" ]]; then
+            log_error "nftables load failed after flush; restoring pre-rollback ruleset..."
+            if nft -f "$safety" 2>/dev/null; then
+                log_warn "Pre-rollback ruleset restored."
+                rm -f -- "$safety"
+            else
+                log_error "Restoring pre-rollback ruleset FAILED; safety copy kept at: $safety"
+            fi
+        elif [[ -n "$safety" && -s "$safety" ]]; then
+            rm -f -- "$safety"
         fi
     else
         if [[ "$DRY_RUN" == false ]] && command -v iptables-restore >/dev/null 2>&1; then
@@ -1437,7 +1687,9 @@ select_and_rollback() {
         printf '  %sRollback Summary:%s\n' "${BOLD}" "${RESET}"
         printf '    Target snapshot : %s\n' "$(sanitize_terminal_text "$(basename "$chosen")")"
         if confirm "Restore firewall rules from this snapshot?"; then
-            rollback_snapshot "$chosen"
+            if guard_frontend_conflict; then
+                with_mutation_lock rollback_snapshot "$chosen"
+            fi
         fi
     else
         log_warn "Invalid snapshot number."
@@ -1479,12 +1731,12 @@ menu_snapshots() {
                 printf '  %sRollback Summary:%s\n' "${BOLD}" "${RESET}"
                 printf '    Target snapshot : %s\n' "$(get_latest_snapshot_label)"
                 if confirm "Roll back firewall rules to the latest snapshot?"; then
-                    with_mutation_lock rollback_snapshot
+                    guard_frontend_conflict && with_mutation_lock rollback_snapshot
                 fi
                 pause_and_clear
                 ;;
             3)
-                with_mutation_lock select_and_rollback
+                select_and_rollback
                 pause_and_clear
                 ;;
             4)
@@ -1499,7 +1751,8 @@ menu_snapshots() {
     done
 }
 
-# Verify whether inbound SSH traffic is permitted before switching INPUT -> DROP
+# Verify whether inbound SSH traffic is permitted before switching INPUT -> DROP.
+# First-match heuristic; fails closed (return 1) on restrictions it cannot verify.
 check_ssh_allowed() {
     [[ "$HAS_IPTABLES" == true ]] || return 0
     local ssh_ports=("22" "ssh")
@@ -1516,18 +1769,44 @@ check_ssh_allowed() {
         [[ -r "$cfg" ]] || continue
         while read -r _ cfg_port _; do
             [[ "$cfg_port" =~ ^[0-9]+$ ]] && ssh_ports+=("$cfg_port")
-        done < <(grep -Ei '^[[:space:]]*Port[[:space:]]+[0-9]+' "$cfg" 2>/dev/null || true)
+        done < <(awk '/^[[:space:]]*Match([[:space:]]|$)/ {exit} /^[[:space:]]*Port[[:space:]]+[0-9]+/ {print $2}' "$cfg" 2>/dev/null || true)
     done
 
-    local rules p line
+    local client_ip="${SSH_CONNECTION:-}"
+    client_ip="${client_ip%% *}"
+    local rules p line src_val="" jump_target=""
     rules="$(iptables -S INPUT 2>/dev/null || true)"
     while IFS= read -r line; do
+        if [[ "$line" =~ ^-A\ INPUT\ -j\ (DROP|REJECT)( |$) && "$line" != *" -p "* && "$line" != *" --dport "* && "$line" != *" -s "* && "$line" != *" -d "* && "$line" != *" -i "* && "$line" != *" -m "* ]]; then
+            log_warn "Blanket terminating rule precedes any SSH ACCEPT: $(sanitize_terminal_text "$line")"
+            return 1
+        fi
+        jump_target=""
+        if [[ "$line" =~ ^-A\ INPUT\ -j\ ([A-Za-z0-9_.-]+) ]]; then
+            jump_target="${BASH_REMATCH[1]}"
+        fi
+        if [[ -n "$jump_target" && ! "$jump_target" =~ ^(ACCEPT|DROP|REJECT|LOG|RETURN|MASQUERADE|DNAT|SNAT|REDIRECT)$ ]]; then
+            log_warn "INPUT jumps to custom chain '${jump_target}'; SSH reachability inside it cannot be verified."
+            continue
+        fi
         [[ "$line" == *"-j ACCEPT"* ]] || continue
         [[ "$line" == *"-p udp"* && "$line" != *"-p tcp"* ]] && continue
         for p in "${ssh_ports[@]}"; do
             if grep -Eq "(--dport ${p}(\b|$)|--dports [0-9,:]*\b${p}\b)" <<< "$line"; then
-                if [[ "$line" == *"-s "* ]]; then
-                    log_warn "Note: Found source-restricted SSH ACCEPT rule: $(sanitize_terminal_text "$line")"
+                if [[ "$line" == *" -i "* ]]; then
+                    log_warn "SSH ACCEPT is interface-restricted and cannot be verified for this session: $(sanitize_terminal_text "$line")"
+                    continue 2
+                fi
+                src_val=""
+                if [[ "$line" =~ (^|[[:space:]])-s\ ([^[:space:]]+) ]]; then
+                    src_val="${BASH_REMATCH[2]}"
+                fi
+                if [[ -n "$src_val" ]]; then
+                    if [[ -n "$client_ip" && "${src_val%%/*}" == "$client_ip" && ( "$src_val" != */* || "$src_val" == */32 ) ]]; then
+                        return 0
+                    fi
+                    log_warn "SSH ACCEPT is source-restricted ('${src_val}') and does not plainly match this session; cannot verify: $(sanitize_terminal_text "$line")"
+                    continue 2
                 fi
                 return 0
             fi
@@ -1536,14 +1815,123 @@ check_ssh_allowed() {
     return 1
 }
 
-# 60-second safety confirmation timer to prevent remote SSH lockout
+deadman_available() {
+    command -v systemd-run >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]
+}
+
+load_deadman_state() {
+    DEADMAN_ENABLED=true
+    if [[ -f "$DEADMAN_STATE_FILE" && ! -L "$DEADMAN_STATE_FILE" ]]; then
+        local state_val=""
+        state_val="$(cat "$DEADMAN_STATE_FILE" 2>/dev/null || true)"
+        case "$state_val" in
+            enabled=false) DEADMAN_ENABLED=false ;;
+            enabled=true) DEADMAN_ENABLED=true ;;
+        esac
+    fi
+}
+
+save_deadman_state() {
+    if [[ "$DRY_RUN" == true ]]; then
+        log_dryrun "Write dead-man's switch state enabled=${DEADMAN_ENABLED} to ${DEADMAN_STATE_FILE} (not executed)"
+        return 0
+    fi
+    local tmp_file=""
+    tmp_file="$(umask 077 && mktemp "${BACKUP_DIR}/.deadman.XXXXXX")" || { log_error "Failed to write dead-man's switch state."; return 1; }
+    printf 'enabled=%s\n' "$DEADMAN_ENABLED" > "$tmp_file" || { rm -f -- "$tmp_file"; return 1; }
+    chmod 600 -- "$tmp_file" 2>/dev/null || true
+    mv -f -- "$tmp_file" "$DEADMAN_STATE_FILE" || { rm -f -- "$tmp_file"; log_error "Failed to save dead-man's switch state."; return 1; }
+    chown root:root -- "$DEADMAN_STATE_FILE" 2>/dev/null || true
+    audit_log "EXEC" "dead-man switch ${DEADMAN_ENABLED}" || true
+    return 0
+}
+
+show_deadman_status() {
+    local state_word="DISABLED" avail_word="unavailable (no systemd-run/systemd)"
+    [[ "$DEADMAN_ENABLED" == true ]] && state_word="ENABLED"
+    deadman_available && avail_word="available (systemd-run + systemd)"
+    printf '    %-18s : %s\n' "Setting" "$state_word"
+    printf '    %-18s : %s\n' "External job" "$avail_word"
+    if [[ -n "$DEADMAN_UNIT" ]]; then
+        printf '    %-18s : %s\n' "Armed unit" "$DEADMAN_UNIT"
+    fi
+    echo ""
+    echo "  When ENABLED, the 60s confirm-timer also arms an independent systemd job."
+    echo "  Typing OK cancels it; timeout, kill, or session loss lets it roll back."
+    echo "  When DISABLED, only the in-process timer protects mutations."
+}
+
+dms_arm() {
+    local snap="$1" seconds="$2"
+    DEADMAN_UNIT=""
+    deadman_available || return 1
+    local unit=""
+    unit="fw-rollback-$(date +%s 2>/dev/null || echo 0)-$$-${RANDOM}"
+    local marker_dir="${BACKUP_DIR}/deadman" marker=""
+    mkdir -p -- "$marker_dir" 2>/dev/null || return 1
+    chmod 700 -- "$marker_dir" 2>/dev/null || true
+    marker="${marker_dir}/${unit}.armed"
+    (umask 077; printf '%s\n%s\n' "$snap" "$seconds" > "$marker") 2>/dev/null || return 1
+    chmod 600 -- "$marker" 2>/dev/null || true
+    if ! systemd-run --collect --unit "$unit" --on-active="${seconds}s" "${BASH:-/bin/bash}" "$SCRIPT_PATH" --rollback-scheduled "$snap" "$unit" >/dev/null 2>&1; then
+        rm -f -- "$marker"
+        return 1
+    fi
+    DEADMAN_UNIT="$unit"
+    audit_log "EXEC" "dead-man switch armed unit=${unit} snapshot=$(basename "$snap") delay=${seconds}s" || true
+    return 0
+}
+
+dms_disarm() {
+    [[ -n "$DEADMAN_UNIT" ]] || return 0
+    local unit="$DEADMAN_UNIT" marker="${BACKUP_DIR}/deadman/${DEADMAN_UNIT}.armed"
+    DEADMAN_UNIT=""
+    rm -f -- "$marker" 2>/dev/null || true
+    systemctl stop "${unit}.timer" >/dev/null 2>&1 || true
+    if systemctl is-active --quiet "${unit}.timer" 2>/dev/null || systemctl is-active --quiet "$unit" 2>/dev/null; then
+        log_warn "Dead-man's timer unit still active after stop attempt: ${unit} (cancellation marker removed; a late firing will no-op)."
+        return 1
+    fi
+    log_info "Dead-man's switch cancelled (${unit})."
+    return 0
+}
+
+scheduled_rollback_action() {
+    local snap="$1" unit="${2:-}"
+    if [[ -z "$unit" || ! "$unit" =~ ^[A-Za-z0-9_.@-]+$ ]]; then
+        log_error "Scheduled rollback refused: invalid unit name."
+        return 1
+    fi
+    local marker="${BACKUP_DIR}/deadman/${unit}.armed"
+    if [[ ! -f "$marker" ]]; then
+        log_info "Dead-man's switch '${unit}' was already cancelled or handled; scheduled rollback skipped."
+        return 0
+    fi
+    rm -f -- "$marker"
+    local backup_real="" snap_real=""
+    backup_real="$(readlink -f "$BACKUP_DIR" 2>/dev/null || true)"
+    snap_real="$(readlink -f "$snap" 2>/dev/null || true)"
+    if [[ -z "$backup_real" || -z "$snap_real" || "$snap_real" != "${backup_real}/"* || -L "$snap" || ! -f "$snap_real" ]]; then
+        log_error "Scheduled rollback refused: snapshot is not a regular file inside ${BACKUP_DIR}."
+        return 1
+    fi
+    log_warn "Dead-man's switch fired (${unit}): rolling back to $(basename "$snap_real")..."
+    rollback_snapshot "$snap_real" "skip_confirm"
+}
+
+# 60-second safety confirmation timer: after a verified interactive mutation,
+# rolls back to the pre-change snapshot unless the operator types OK in time.
+# Exempt by design: CLI --allow (additive, verified, non-interactive),
+# --save (file write, syntax-tested, atomic), clean reset to ACCEPT,
+# and creation of an empty chain (no traffic effect).
 run_with_rollback_timer() {
     local snap_override="${1:-}"
     local timeout_sec="$AUTO_ROLLBACK_SECONDS"
-    if [[ "$DRY_RUN" == true || "$FORCE_MODE" == true ]]; then
+    if [[ "$DRY_RUN" == true ]]; then
         return 0
     fi
     if ! confirm "Enable ${timeout_sec}s auto-rollback timer to prevent SSH lockout?"; then
+        log_warn "Auto-rollback timer declined: change is kept without a safety window."
         return 0
     fi
 
@@ -1557,6 +1945,13 @@ run_with_rollback_timer() {
     fi
 
     tx_begin "$latest_snap"
+    if [[ "$DEADMAN_ENABLED" == true ]]; then
+        if dms_arm "$latest_snap" "$timeout_sec"; then
+            log_warn "External dead-man's switch ARMED (${DEADMAN_UNIT}): rollback will run in ${timeout_sec}s even if this script dies."
+        else
+            log_warn "Dead-man's switch could not be armed; relying on the in-process timer only."
+        fi
+    fi
     echo ""
     log_warn "Changes applied! Type 'OK' and press Enter within ${timeout_sec} seconds to keep them."
     log_warn "Without confirmation, rules automatically roll back to $(basename "$latest_snap")."
@@ -1564,6 +1959,9 @@ run_with_rollback_timer() {
     local reply="" rc=0
     safe_read -t "$timeout_sec" -p "  Confirm [OK]: " reply || rc=$?
     if ((rc == 0)) && [[ "${reply^^}" == "OK" ]]; then
+        if [[ -n "$DEADMAN_UNIT" ]] && ! dms_disarm; then
+            log_warn "Dead-man's switch cancellation could not be fully verified; its marker was removed, so a late firing will no-op."
+        fi
         tx_end
         log_success "Changes confirmed and retained."
     else
@@ -1576,6 +1974,29 @@ run_with_rollback_timer() {
 # ------------------------------------------------------------------------------
 # 3. Table & Chain Management (iptables)
 # ------------------------------------------------------------------------------
+# Entry-point guard: while firewalld/ufw is active it owns the ruleset and will
+# discard/reload over direct iptables edits. Internal safety rollbacks (tx_abort)
+# deliberately bypass this guard. Returns 0=safe to proceed (incl. dry-run/--force).
+guard_frontend_conflict() {
+    if [[ "$ACT_FIREWALLD" != true && "$ACT_UFW" != true ]]; then
+        return 0
+    fi
+    local owners=""
+    [[ "$ACT_FIREWALLD" == true ]] && owners+="firewalld "
+    [[ "$ACT_UFW" == true ]] && owners+="ufw "
+    owners="${owners% }"
+    if [[ "$DRY_RUN" == true ]]; then
+        log_warn "Dry-run preview only: a live run would be BLOCKED while ${owners} is active (it owns the ruleset; disable it via menu 2 first)."
+        return 0
+    fi
+    if [[ "$FORCE_MODE" == true ]]; then
+        log_warn "FORCE override: proceeding with direct iptables edits despite active frontend(s): ${owners}. The frontend may discard these changes on reload/reboot."
+        return 0
+    fi
+    log_error "Refusing direct iptables edits while ${owners} is active: it owns the ruleset and will discard these changes. Disable it first (menu 2), then retry."
+    return 1
+}
+
 ensure_iptables() {
     if [[ "$HAS_IPTABLES" == false ]]; then
         log_error "iptables is not installed on this system."
@@ -1601,31 +2022,37 @@ print_iptables_table() {
 }
 
 select_table() {
-    echo "" >&2
-    printf '  %sSelect Table:%s\n' "${BOLD}" "${RESET}" >&2
-    echo "    1) filter   (default)" >&2
-    echo "    2) nat" >&2
-    echo "    3) mangle" >&2
-    echo "    4) raw" >&2
-    echo "    5) security" >&2
+    echo ""
+    printf '  %sSelect Table:%s\n' "${BOLD}" "${RESET}"
+    echo "    1) filter   (default)"
+    echo "    2) nat"
+    echo "    3) mangle"
+    echo "    4) raw"
+    echo "    5) security"
     local t_opt=""
     if ! safe_read -p "  Selection [1-5, default 1, c=cancel]: " t_opt || is_cancel "$t_opt"; then
         return 1
     fi
     case "${t_opt:-1}" in
-        1) printf 'filter\n' ;;
-        2) printf 'nat\n' ;;
-        3) printf 'mangle\n' ;;
-        4) printf 'raw\n' ;;
-        5) printf 'security\n' ;;
-        *) log_warn "Invalid selection; defaulting to 'filter'." >&2; printf 'filter\n' ;;
+        1) SELECTED_TABLE="filter" ;;
+        2) SELECTED_TABLE="nat" ;;
+        3) SELECTED_TABLE="mangle" ;;
+        4) SELECTED_TABLE="raw" ;;
+        5) SELECTED_TABLE="security" ;;
+        *) log_warn "Invalid selection; defaulting to 'filter'."; SELECTED_TABLE="filter" ;;
     esac
+    return 0
 }
 
 create_chain_action() {
     local tbl="$1" cname="$2"
-    create_snapshot "new_chain" || true
+    create_snapshot_required "new_chain" || return 1
     if run_cmd iptables -t "$tbl" -N "$cname"; then
+        if [[ "$DRY_RUN" == false ]] && ! iptables -t "$tbl" -S "$cname" >/dev/null 2>&1; then
+            log_error "Post-apply verification failed: chain '$cname' not found after creation."
+            rollback_to_latest_snapshot || true
+            return 1
+        fi
         log_success "Chain '$cname' created in table '$tbl'."
     else
         log_error "Failed to create chain '$cname'."
@@ -1635,9 +2062,17 @@ create_chain_action() {
 
 delete_chain_action() {
     local tbl="$1" cname="$2"
-    create_snapshot "del_chain" || true
+    create_snapshot_required "del_chain" || return 1
+    local snap=""
+    snap="$(snapshot_latest_path)"
     if run_cmd iptables -t "$tbl" -F "$cname" && run_cmd iptables -t "$tbl" -X "$cname"; then
+        if [[ "$DRY_RUN" == false ]] && iptables -t "$tbl" -S "$cname" >/dev/null 2>&1; then
+            log_error "Post-apply verification failed: chain '$cname' still exists after deletion."
+            rollback_to_latest_snapshot || true
+            return 1
+        fi
         log_success "Chain '$cname' deleted from table '$tbl'."
+        run_with_rollback_timer "$snap"
     else
         log_error "Failed to delete chain '$cname' (ensure it exists and is unreferenced)."
         return 1
@@ -1646,16 +2081,30 @@ delete_chain_action() {
 
 flush_chain_action() {
     local tbl="$1" cname="$2"
-    create_snapshot "flush_${tbl}" || true
+    create_snapshot_required "flush_${tbl}" || return 1
+    local snap=""
+    snap="$(snapshot_latest_path)"
     if [[ -n "$cname" ]]; then
-        run_cmd iptables -t "$tbl" -F "$cname" && log_success "Flushed chain '$cname' in table '$tbl'."
+        if run_cmd iptables -t "$tbl" -F "$cname"; then
+            log_success "Flushed chain '$cname' in table '$tbl'."
+        else
+            log_error "Failed to flush chain '$cname' in table '$tbl'."
+            return 1
+        fi
     else
-        run_cmd iptables -t "$tbl" -F && log_success "Flushed all chains in table '$tbl'."
+        if run_cmd iptables -t "$tbl" -F; then
+            log_success "Flushed all chains in table '$tbl'."
+        else
+            log_error "Failed to flush table '$tbl'."
+            return 1
+        fi
     fi
+    run_with_rollback_timer "$snap"
 }
 
 menu_tables_chains() {
     ensure_iptables || { pause_and_clear; return 0; }
+    guard_frontend_conflict || { pause_and_clear; return 0; }
     local opt="" tbl="" cname="" rc=0
     while true; do
         clear_screen
@@ -1675,12 +2124,14 @@ menu_tables_chains() {
         fi
         case "$opt" in
             1)
-                tbl="$(select_table)" || { log_info "Cancelled."; pause_and_clear; continue; }
+                select_table || { log_info "Cancelled."; pause_and_clear; continue; }
+                tbl="$SELECTED_TABLE"
                 print_iptables_table "$tbl"
                 pause_and_clear
                 ;;
             2)
-                tbl="$(select_table)" || { log_info "Cancelled."; pause_and_clear; continue; }
+                select_table || { log_info "Cancelled."; pause_and_clear; continue; }
+                tbl="$SELECTED_TABLE"
                 if ! safe_read -p "  New custom chain name (c=cancel): " cname || is_cancel "$cname"; then
                     log_info "Cancelled."
                 elif ! is_valid_chain_name "$cname"; then
@@ -1699,7 +2150,8 @@ menu_tables_chains() {
                 pause_and_clear
                 ;;
             3)
-                tbl="$(select_table)" || { log_info "Cancelled."; pause_and_clear; continue; }
+                select_table || { log_info "Cancelled."; pause_and_clear; continue; }
+                tbl="$SELECTED_TABLE"
                 if ! safe_read -p "  Custom chain name to delete (c=cancel): " cname || is_cancel "$cname"; then
                     log_info "Cancelled."
                 elif ! is_valid_chain_name "$cname"; then
@@ -1718,7 +2170,8 @@ menu_tables_chains() {
                 pause_and_clear
                 ;;
             4)
-                tbl="$(select_table)" || { log_info "Cancelled."; pause_and_clear; continue; }
+                select_table || { log_info "Cancelled."; pause_and_clear; continue; }
+                tbl="$SELECTED_TABLE"
                 if ! safe_read -p "  Chain to flush (Enter=ALL chains in ${tbl}, c=cancel): " cname || is_cancel "$cname"; then
                     log_info "Cancelled."
                 elif [[ -n "$cname" ]] && ! is_valid_chain_name "$cname"; then
@@ -1756,13 +2209,23 @@ apply_rule_idempotent() {
         return 0
     fi
 
+    local apply_rc=0
     if [[ "$mode" == "I" && -n "$pos" ]]; then
-        run_cmd iptables -t "$tbl" -I "$chain" "$pos" "${rule_args[@]+"${rule_args[@]}"}"
+        run_cmd iptables -t "$tbl" -I "$chain" "$pos" "${rule_args[@]+"${rule_args[@]}"}" || apply_rc=$?
     elif [[ "$mode" == "I" ]]; then
-        run_cmd iptables -t "$tbl" -I "$chain" "${rule_args[@]+"${rule_args[@]}"}"
+        run_cmd iptables -t "$tbl" -I "$chain" "${rule_args[@]+"${rule_args[@]}"}" || apply_rc=$?
     else
-        run_cmd iptables -t "$tbl" -A "$chain" "${rule_args[@]+"${rule_args[@]}"}"
+        run_cmd iptables -t "$tbl" -A "$chain" "${rule_args[@]+"${rule_args[@]}"}" || apply_rc=$?
     fi
+    if ((apply_rc != 0)); then
+        return "$apply_rc"
+    fi
+    if [[ "$DRY_RUN" == false ]] && ! iptables -t "$tbl" -C "$chain" "${rule_args[@]+"${rule_args[@]}"}" 2>/dev/null; then
+        log_error "Post-apply verification failed: rule not found in table '${tbl}' chain '${chain}' after successful apply."
+        rollback_to_latest_snapshot || true
+        return 1
+    fi
+    return 0
 }
 
 rb_fmt() {
@@ -1783,7 +2246,7 @@ build_rule_args() {
     [[ -n "$rb_iif" ]] && RULE_ARGS+=(-i "$rb_iif")
     [[ -n "$rb_oif" ]] && RULE_ARGS+=(-o "$rb_oif")
 
-    if [[ "$rb_proto" =~ ^(tcp|udp)$ ]]; then
+    if [[ "$rb_proto" =~ ^(tcp|udp|sctp|dccp)$ ]]; then
         if [[ -n "$rb_sport" ]]; then
             if [[ "$rb_sport" == *,* ]]; then
                 RULE_ARGS+=(-m multiport --sports "$rb_sport")
@@ -1820,16 +2283,76 @@ build_rule_args() {
         fi
     fi
 
+    if [[ -n "$rb_set_name" ]]; then
+        RULE_ARGS+=(-m set --match-set "$rb_set_name" "$rb_set_dirs")
+    fi
+    if [[ -n "$rb_string_pat" ]]; then
+        RULE_ARGS+=(-m string --string "$rb_string_pat" --algo "${rb_string_algo:-bm}")
+    fi
+    if [[ -n "$rb_u32" ]]; then
+        RULE_ARGS+=(-m u32 --u32 "$rb_u32")
+    fi
+    if [[ -n "$rb_length" ]]; then
+        if [[ "$rb_length" == \!* ]]; then
+            RULE_ARGS+=(-m length ! --length "${rb_length#!}")
+        else
+            RULE_ARGS+=(-m length --length "$rb_length")
+        fi
+    fi
+    if [[ -n "$rb_ttl" ]]; then
+        local _ttl_op="${rb_ttl%%:*}" _ttl_val="${rb_ttl#*:}"
+        RULE_ARGS+=(-m ttl "--ttl-${_ttl_op}" "$_ttl_val")
+    fi
+    if [[ -n "$rb_owner" ]]; then
+        local _owner_kind="${rb_owner%%:*}" _owner_val="${rb_owner#*:}"
+        RULE_ARGS+=(-m owner "--${_owner_kind}-owner" "$_owner_val")
+    fi
+
     [[ -n "$rb_comment" ]] && RULE_ARGS+=(-m comment --comment "$rb_comment")
 
     if [[ -n "$rb_action" ]]; then
         RULE_ARGS+=(-j "$rb_action")
         case "$rb_action" in
             REJECT)   [[ -n "$rb_reject_with" ]] && RULE_ARGS+=(--reject-with "$rb_reject_with") ;;
-            LOG)      [[ -n "$rb_log_prefix" ]]  && RULE_ARGS+=(--log-prefix "$rb_log_prefix") ;;
-            DNAT)     [[ -n "$rb_to_dest" ]]     && RULE_ARGS+=(--to-destination "$rb_to_dest") ;;
+            LOG)
+                [[ -n "$rb_log_prefix" ]] && RULE_ARGS+=(--log-prefix "$rb_log_prefix")
+                [[ -n "$rb_log_level" ]]  && RULE_ARGS+=(--log-level "$rb_log_level")
+                if [[ -n "$rb_log_flags" ]]; then
+                    local _log_flag _log_flags=()
+                    local IFS=','
+                    read -r -a _log_flags <<< "$rb_log_flags"
+                    for _log_flag in "${_log_flags[@]}"; do
+                        RULE_ARGS+=("--log-${_log_flag}")
+                    done
+                fi
+                ;;
+            DNAT)
+                [[ -n "$rb_to_dest" ]] && RULE_ARGS+=(--to-destination "$rb_to_dest")
+                [[ "$rb_dnat_random" == true ]] && RULE_ARGS+=(--random-fully)
+                ;;
             SNAT)     [[ -n "$rb_to_src" ]]      && RULE_ARGS+=(--to-source "$rb_to_src") ;;
             REDIRECT) [[ -n "$rb_to_ports" ]]    && RULE_ARGS+=(--to-ports "$rb_to_ports") ;;
+            MASQUERADE) [[ -n "$rb_masq_to_ports" ]] && RULE_ARGS+=(--to-ports "$rb_masq_to_ports") ;;
+            CT)
+                case "$rb_ct_kind" in
+                    notrack)  RULE_ARGS+=(--notrack) ;;
+                    zone)     RULE_ARGS+=(--zone "$rb_ct_value") ;;
+                    helper)   RULE_ARGS+=(--helper "$rb_ct_value") ;;
+                    ctevents) RULE_ARGS+=(--ctevents "$rb_ct_value") ;;
+                esac
+                ;;
+            NFLOG)
+                [[ -n "$rb_nflog_group" ]]     && RULE_ARGS+=(--nflog-group "$rb_nflog_group")
+                [[ -n "$rb_nflog_prefix" ]]    && RULE_ARGS+=(--nflog-prefix "$rb_nflog_prefix")
+                [[ -n "$rb_nflog_threshold" ]] && RULE_ARGS+=(--nflog-threshold "$rb_nflog_threshold")
+                ;;
+            QUEUE)
+                case "$rb_queue_kind" in
+                    num)     RULE_ARGS+=(--queue-num "$rb_queue_value") ;;
+                    balance) RULE_ARGS+=(--queue-balance "$rb_queue_value") ;;
+                esac
+                [[ "$rb_queue_bypass" == true ]] && RULE_ARGS+=(--queue-bypass)
+                ;;
         esac
     fi
 }
@@ -1853,6 +2376,18 @@ print_rule_summary() {
     [[ -n "$rb_limit" ]]   && printf '    %-18s : %s (burst %s)\n' "Rate Limit" "$rb_limit" "${rb_burst:-5}"
     [[ -n "$rb_recent" ]]  && printf '    %-18s : %s\n' "Recent Tracker" "$rb_recent"
     [[ -n "$rb_comment" ]] && printf '    %-18s : %s\n' "Comment" "$(sanitize_terminal_text "$rb_comment")"
+    [[ -n "$rb_set_name" ]]    && printf '    %-18s : %s\n' "Set Match" "$rb_set_name $rb_set_dirs"
+    [[ -n "$rb_string_pat" ]]  && printf '    %-18s : %s\n' "String Match" "$rb_string_pat (${rb_string_algo:-bm})"
+    [[ -n "$rb_u32" ]]         && printf '    %-18s : %s\n' "U32 Match" "$rb_u32"
+    [[ -n "$rb_length" ]]      && printf '    %-18s : %s\n' "Length Match" "$rb_length"
+    [[ -n "$rb_ttl" ]]         && printf '    %-18s : %s\n' "TTL Match" "$rb_ttl"
+    [[ -n "$rb_owner" ]]       && printf '    %-18s : %s\n' "Owner Match" "$rb_owner"
+    [[ -n "$rb_masq_to_ports" ]] && printf '    %-18s : %s\n' "Masq. To Ports" "$rb_masq_to_ports"
+    [[ "$rb_dnat_random" == true ]] && printf '    %-18s : %s\n' "DNAT Random" "--random-fully"
+    [[ -n "$rb_log_level" || -n "$rb_log_flags" ]] && printf '    %-18s : %s\n' "Log Extras" "level=${rb_log_level:-none} flags=${rb_log_flags:-none}"
+    [[ -n "$rb_ct_display" ]]  && printf '    %-18s : %s\n' "CT Option" "$rb_ct_display"
+    [[ -n "$rb_nflog_display" ]] && printf '    %-18s : %s\n' "NFLOG" "$rb_nflog_display"
+    [[ -n "$rb_queue_display" ]] && printf '    %-18s : %s\n' "QUEUE" "$rb_queue_display"
     printf '    %-18s : %s\n' "Action (-j)" "$rb_action"
     printf '    %-18s : %s%s%s\n' "Command" "$CYAN" "$preview_str" "$RESET"
     print_separator
@@ -1862,12 +2397,16 @@ apply_builder_rule_action() {
     local tbl="$1" mode="$2" pos="$3" chain="$4" action="$5"
     shift 5
     local args=("$@")
-    if [[ "$tbl" == "nat" && "$action" =~ ^(DNAT|SNAT|MASQUERADE)$ ]]; then
-        enable_ip_forward
-    fi
-    create_snapshot "builder_add_rule" || true
+    create_snapshot_required "builder_add_rule" || return 1
+    local snap=""
+    snap="$(snapshot_latest_path)"
     if apply_rule_idempotent "$tbl" "$mode" "$pos" "$chain" "${args[@]+"${args[@]}"}"; then
-        log_success "Rule processed successfully."
+        if [[ "$DRY_RUN" == true ]]; then
+            log_dryrun "Rule would be applied (simulated)."
+        else
+            log_success "Rule processed successfully."
+        fi
+        run_with_rollback_timer "$snap"
         return 0
     fi
     log_error "Failed to apply rule."
@@ -1876,6 +2415,7 @@ apply_builder_rule_action() {
 
 menu_add_rule() {
     ensure_iptables || { pause_and_clear; return 0; }
+    guard_frontend_conflict || { pause_and_clear; return 0; }
 
     local rb_table="filter" rb_chain="INPUT" rb_mode="A" rb_pos=""
     local rb_proto="" rb_src="" rb_dst="" rb_sport="" rb_dport=""
@@ -1883,6 +2423,12 @@ menu_add_rule() {
     local rb_limit="" rb_burst="" rb_recent="" rb_comment=""
     local rb_action="ACCEPT" rb_reject_with="" rb_log_prefix=""
     local rb_to_dest="" rb_to_src="" rb_to_ports=""
+    local rb_set_name="" rb_set_dirs="" rb_string_pat="" rb_string_algo=""
+    local rb_u32="" rb_length="" rb_ttl="" rb_owner=""
+    local rb_masq_to_ports="" rb_dnat_random="" rb_log_level="" rb_log_flags=""
+    local rb_ct_kind="" rb_ct_value="" rb_ct_display=""
+    local rb_nflog_group="" rb_nflog_prefix="" rb_nflog_threshold="" rb_nflog_display=""
+    local rb_queue_kind="" rb_queue_value="" rb_queue_bypass="" rb_queue_display=""
 
     local sel="" v="" mode_label="" preview_str="" rc=0
     local preview_args=()
@@ -1926,15 +2472,28 @@ menu_add_rule() {
         printf '    %-4s %-18s : %s\n' "17)" "Action (-j)"     "$(rb_fmt "$rb_action")"
         case "$rb_action" in
             REJECT)   printf '    %-4s %-18s : %s\n' "18)" "Reject With"    "$(rb_fmt "$rb_reject_with")" ;;
-            LOG)      printf '    %-4s %-18s : %s\n' "18)" "Log Prefix"     "$(rb_fmt "$rb_log_prefix")" ;;
-            DNAT)     printf '    %-4s %-18s : %s\n' "18)" "To Destination" "$(rb_fmt "$rb_to_dest")" ;;
+            LOG)      printf '    %-4s %-18s : %s\n' "18)" "Log Prefix"     "$(rb_fmt "${rb_log_prefix}${rb_log_level:+ (level ${rb_log_level})}${rb_log_flags:+ (${rb_log_flags})}")" ;;
+            DNAT)     printf '    %-4s %-18s : %s\n' "18)" "To Destination" "$(rb_fmt "${rb_to_dest}${rb_dnat_random:+ (+random-fully)}")" ;;
             SNAT)     printf '    %-4s %-18s : %s\n' "18)" "To Source"      "$(rb_fmt "$rb_to_src")" ;;
             REDIRECT) printf '    %-4s %-18s : %s\n' "18)" "To Ports"       "$(rb_fmt "$rb_to_ports")" ;;
+            MASQUERADE) printf '    %-4s %-18s : %s\n' "18)" "To Ports"     "$(rb_fmt "$rb_masq_to_ports")" ;;
+            CT)       printf '    %-4s %-18s : %s\n' "18)" "CT Option"      "$(rb_fmt "$rb_ct_display")" ;;
+            NFLOG)    printf '    %-4s %-18s : %s\n' "18)" "NFLOG"          "$(rb_fmt "$rb_nflog_display")" ;;
+            QUEUE)    printf '    %-4s %-18s : %s\n' "18)" "QUEUE"          "$(rb_fmt "$rb_queue_display")" ;;
         esac
 
-        if [[ ( -n "$rb_sport" || -n "$rb_dport" ) && ! "$rb_proto" =~ ^(tcp|udp)$ ]]; then
+        echo ""
+        printf '  %s[ MATCH EXTENSIONS ]%s\n' "${BOLD}" "${RESET}"
+        printf '    %-4s %-18s : %s\n' "19)" "Set Match"      "$(rb_fmt "${rb_set_name}${rb_set_name:+ $rb_set_dirs}")"
+        printf '    %-4s %-18s : %s\n' "20)" "String Match"   "$(rb_fmt "${rb_string_pat}${rb_string_pat:+ (${rb_string_algo:-bm})}")"
+        printf '    %-4s %-18s : %s\n' "21)" "U32 Match"      "$(rb_fmt "$rb_u32")"
+        printf '    %-4s %-18s : %s\n' "22)" "Length Match"   "$(rb_fmt "$rb_length")"
+        printf '    %-4s %-18s : %s\n' "23)" "TTL Match"      "$(rb_fmt "$rb_ttl")"
+        printf '    %-4s %-18s : %s\n' "24)" "Owner Match"    "$(rb_fmt "$rb_owner")"
+
+        if [[ ( -n "$rb_sport" || -n "$rb_dport" ) && ! "$rb_proto" =~ ^(tcp|udp|sctp|dccp)$ ]]; then
             echo ""
-            printf '  %s[!] Ports are set, but Protocol is not tcp/udp (ports omitted from preview).%s\n' "$YELLOW" "$RESET"
+            printf '  %s[!] Ports are set, but Protocol is not tcp/udp/sctp/dccp (ports omitted from preview).%s\n' "$YELLOW" "$RESET"
         fi
         if [[ -n "$rb_tcpflags" && "$rb_proto" != "tcp" ]]; then
             echo ""
@@ -1944,6 +2503,10 @@ menu_add_rule() {
             echo ""
             printf '  %s[!] Action '\''%s'\'' is normally used in table '\''nat'\'' (current: %s).%s\n' "$YELLOW" "$rb_action" "$rb_table" "$RESET"
         fi
+        if [[ -n "$rb_owner" && "$rb_chain" != "OUTPUT" && "$rb_chain" != "POSTROUTING" ]]; then
+            echo ""
+            printf '  %s[!] Owner match is only valid in OUTPUT/POSTROUTING (current chain: %s).%s\n' "$YELLOW" "$rb_chain" "$RESET"
+        fi
 
         echo ""
         printf '  %sLive Preview:%s\n' "${BOLD}" "${RESET}"
@@ -1951,7 +2514,7 @@ menu_add_rule() {
         print_separator
         printf '    [%sA%s] Apply Rule   [%sR%s] Reset Form   [%s0%s] Back to Main Menu\n' \
             "${GREEN}${BOLD}" "$RESET" "${YELLOW}${BOLD}" "$RESET" "${RED}${BOLD}" "$RESET"
-        printf '  %s  Enter 1-18 to edit; bare Enter clears optional fields; '\''c'\'' cancels edit.%s\n' "$DIM" "$RESET"
+        printf '  %s  Enter 1-24 to edit; bare Enter clears optional fields; '\''c'\'' cancels edit.%s\n' "$DIM" "$RESET"
 
         rc=0
         safe_read -p "  Selection: " sel || rc=$?
@@ -2010,13 +2573,13 @@ menu_add_rule() {
                 fi
                 ;;
             4)
-                safe_read -p "  Protocol [tcp/udp/icmp/all] (Enter=clear, c=cancel): " v || continue
+                safe_read -p "  Protocol [tcp/udp/icmp/sctp/dccp/udplite/all] (Enter=clear, c=cancel): " v || continue
                 is_cancel "$v" && continue
                 v="${v,,}"
-                if [[ -z "$v" || "$v" =~ ^(tcp|udp|icmp|all)$ ]]; then
+                if [[ -z "$v" || "$v" =~ ^(tcp|udp|icmp|sctp|dccp|udplite|all)$ ]]; then
                     rb_proto="$v"
                 else
-                    log_warn "Protocol must be tcp, udp, icmp, or all."
+                    log_warn "Protocol must be tcp, udp, icmp, sctp, dccp, udplite, or all."
                     sleep 1
                 fi
                 ;;
@@ -2119,7 +2682,7 @@ menu_add_rule() {
                     rb_limit="$v"
                     safe_read -p "  Limit Burst (>=1, Enter=default 5, c=cancel): " v || continue
                     if ! is_cancel "$v"; then
-                        if [[ -z "$v" || "$v" =~ ^[1-9][0-9]*$ ]]; then
+                        if [[ -z "$v" || "$v" =~ ^[1-9][0-9]{0,5}$ ]]; then
                             rb_burst="$v"
                         else
                             log_warn "Burst must be a positive integer."
@@ -2135,7 +2698,7 @@ menu_add_rule() {
                 safe_read -p "  Recent Tracker ('set' or seconds/hits, e.g. 60/20; Enter=clear, c=cancel): " v || continue
                 is_cancel "$v" && continue
                 v="${v,,}"
-                if [[ -z "$v" || "$v" == "set" || "$v" =~ ^[1-9][0-9]*/[1-9][0-9]*$ ]]; then
+                if [[ -z "$v" || "$v" == "set" || "$v" =~ ^[1-9][0-9]{0,5}/[1-9][0-9]{0,5}$ ]]; then
                     rb_recent="$v"
                 else
                     log_warn "Format must be 'set' or <seconds>/<hits> (e.g. 60/20)."
@@ -2154,15 +2717,22 @@ menu_add_rule() {
                 fi
                 ;;
             17)
-                safe_read -p "  Action [ACCEPT/DROP/REJECT/LOG/RETURN/MASQUERADE/DNAT/SNAT/REDIRECT/chain] (Enter=${rb_action}, c=cancel): " v || continue
+                safe_read -p "  Action [ACCEPT/DROP/REJECT/LOG/RETURN/MASQUERADE/DNAT/SNAT/REDIRECT/CT/NFLOG/QUEUE/NOTRACK/chain] (Enter=${rb_action}, c=cancel): " v || continue
                 is_cancel "$v" && continue
                 [[ -z "$v" ]] && continue
-                if is_valid_chain_name "$v"; then
-                    rb_action="$v"
-                else
-                    log_warn "Invalid action/target name."
-                    sleep 1
-                fi
+                case "${v^^}" in
+                    ACCEPT|DROP|REJECT|LOG|RETURN|MASQUERADE|DNAT|SNAT|REDIRECT|CT|NFLOG|QUEUE|NOTRACK)
+                        rb_action="${v^^}"
+                        ;;
+                    *)
+                        if is_valid_chain_name "$v"; then
+                            rb_action="$v"
+                        else
+                            log_warn "Invalid action/target name."
+                            sleep 1
+                        fi
+                        ;;
+                esac
                 ;;
             18)
                 case "$rb_action" in
@@ -2175,12 +2745,36 @@ menu_add_rule() {
                         safe_read -p "  Log Prefix (e.g. '[FW-DROP] '; Enter=clear, c=cancel): " v || continue
                         is_cancel "$v" && continue
                         rb_log_prefix="$(sanitize_terminal_text "$v")"
+                        safe_read -p "  Log Level [0-7|emerg|alert|crit|err|warning|notice|info|debug] (Enter=clear, c=cancel): " v || continue
+                        is_cancel "$v" && continue
+                        if [[ -z "$v" ]] || is_valid_log_level "$v"; then
+                            rb_log_level="$v"
+                        else
+                            log_warn "Invalid log level."
+                            sleep 1
+                            continue
+                        fi
+                        safe_read -p "  Log Flags [tcp-sequence,tcp-options,ip-options,uid] (Enter=clear, c=cancel): " v || continue
+                        is_cancel "$v" && continue
+                        if [[ -z "$v" ]] || is_valid_log_flags "$v"; then
+                            rb_log_flags="$v"
+                        else
+                            log_warn "Invalid log flags (use tcp-sequence,tcp-options,ip-options,uid)."
+                            sleep 1
+                        fi
                         ;;
                     DNAT)
-                        safe_read -p "  To Destination (e.g. 192.168.1.10:80; Enter=clear, c=cancel): " v || continue
+                        safe_read -p "  To Destination (e.g. 192.168.1.10:80 or 192.168.1.10:8080-8090; Enter=clear, c=cancel): " v || continue
                         is_cancel "$v" && continue
                         if [[ -z "$v" ]] || is_valid_to_dest "$v"; then
                             rb_to_dest="$v"
+                            safe_read -p "  Random-fully hashing? [y/N, c=cancel]: " v || continue
+                            is_cancel "$v" && continue
+                            if [[ "$v" =~ ^[Yy]$ ]]; then
+                                rb_dnat_random="true"
+                            else
+                                rb_dnat_random=""
+                            fi
                         else
                             log_warn "Invalid DNAT destination (use IP or IP:port)."
                             sleep 1
@@ -2206,11 +2800,174 @@ menu_add_rule() {
                             sleep 1
                         fi
                         ;;
+                    MASQUERADE)
+                        safe_read -p "  To Ports (single port or range, e.g. 8080 or 1000-2000; Enter=clear, c=cancel): " v || continue
+                        is_cancel "$v" && continue
+                        if [[ -z "$v" ]] || is_valid_port_range "$v"; then
+                            rb_masq_to_ports="$v"
+                        else
+                            log_warn "Invalid MASQUERADE port/range (1-65535)."
+                            sleep 1
+                        fi
+                        ;;
+                    CT)
+                        safe_read -p "  CT option [notrack|zone:N|helper:NAME|ctevents:list] (Enter=clear, c=cancel): " v || continue
+                        is_cancel "$v" && continue
+                        if [[ -z "$v" ]]; then
+                            rb_ct_kind=""; rb_ct_value=""; rb_ct_display=""
+                        elif [[ "${v,,}" == "notrack" ]]; then
+                            rb_ct_kind="notrack"; rb_ct_value=""; rb_ct_display="--notrack"
+                        elif [[ "$v" == zone:* ]] && is_valid_u16 "${v#*:}"; then
+                            rb_ct_kind="zone"; rb_ct_value="${v#*:}"; rb_ct_display="--zone ${rb_ct_value}"
+                        elif [[ "$v" == helper:* && "${v#*:}" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+                            rb_ct_kind="helper"; rb_ct_value="${v#*:}"; rb_ct_display="--helper ${rb_ct_value}"
+                        elif [[ "$v" == ctevents:* && "${v#*:}" =~ ^(new|related|established|reply|destroyed|assured|helper|drop|refresh)(,(new|related|established|reply|destroyed|assured|helper|drop|refresh))*$ ]]; then
+                            rb_ct_kind="ctevents"; rb_ct_value="${v#*:}"; rb_ct_display="--ctevents ${rb_ct_value}"
+                        else
+                            log_warn "Invalid CT option (use notrack, zone:N, helper:NAME, or ctevents:list)."
+                            sleep 1
+                        fi
+                        ;;
+                    NFLOG)
+                        safe_read -p "  NFLOG Group (0-65535; Enter=clear all NFLOG, c=cancel): " v || continue
+                        is_cancel "$v" && continue
+                        if [[ -z "$v" ]]; then
+                            rb_nflog_group=""; rb_nflog_prefix=""; rb_nflog_threshold=""; rb_nflog_display=""
+                        elif ! is_valid_u16 "$v"; then
+                            log_warn "Invalid NFLOG group (0-65535)."
+                            sleep 1
+                        else
+                            rb_nflog_group="$v"
+                            safe_read -p "  NFLOG Prefix (Enter=none, c=cancel): " v || continue
+                            is_cancel "$v" && continue
+                            rb_nflog_prefix="$(sanitize_terminal_text "$v")"
+                            safe_read -p "  NFLOG Threshold (0-65535; Enter=none, c=cancel): " v || continue
+                            is_cancel "$v" && continue
+                            if [[ -z "$v" ]] || is_valid_u16 "$v"; then
+                                rb_nflog_threshold="$v"
+                            else
+                                log_warn "Invalid NFLOG threshold (0-65535)."
+                                rb_nflog_threshold=""
+                                sleep 1
+                            fi
+                            rb_nflog_display="group ${rb_nflog_group}${rb_nflog_prefix:+ prefix=${rb_nflog_prefix}}${rb_nflog_threshold:+ threshold=${rb_nflog_threshold}}"
+                        fi
+                        ;;
+                    QUEUE)
+                        safe_read -p "  QUEUE option [num:N[-M][+bypass]|balance:LO-HI[+bypass]] (Enter=clear, c=cancel): " v || continue
+                        is_cancel "$v" && continue
+                        if [[ -z "$v" ]]; then
+                            rb_queue_kind=""; rb_queue_value=""; rb_queue_bypass=""; rb_queue_display=""
+                        else
+                            local _q_bypass=false
+                            [[ "$v" == *+bypass ]] && _q_bypass=true
+                            local _q_spec="${v%+bypass}"
+                            if [[ "$_q_spec" == num:* ]] && is_valid_port_range "${_q_spec#*:}"; then
+                                rb_queue_kind="num"; rb_queue_value="${_q_spec#*:}"; rb_queue_bypass="$_q_bypass"
+                                rb_queue_display="--queue-num ${rb_queue_value}"
+                                [[ "$_q_bypass" == true ]] && rb_queue_display+=" --queue-bypass"
+                            elif [[ "$_q_spec" == balance:* && "${_q_spec#*:}" == *-* ]] && is_valid_port_range "${_q_spec#*:}"; then
+                                rb_queue_kind="balance"; rb_queue_value="${_q_spec#*:}"; rb_queue_bypass="$_q_bypass"
+                                rb_queue_display="--queue-balance ${rb_queue_value}"
+                                [[ "$_q_bypass" == true ]] && rb_queue_display+=" --queue-bypass"
+                            else
+                                log_warn "Invalid QUEUE option (use num:N, num:N-M, or balance:LO-HI, optional +bypass)."
+                                sleep 1
+                            fi
+                        fi
+                        ;;
                     *)
-                        log_warn "Option 18 applies only to REJECT, LOG, DNAT, SNAT, or REDIRECT."
+                        log_warn "Option 18 applies only to REJECT, LOG, DNAT, SNAT, REDIRECT, MASQUERADE, CT, NFLOG, or QUEUE."
                         sleep 1
                         ;;
                 esac
+                ;;
+            19)
+                safe_read -p "  Set Name [!]name (e.g. blocklist or !blocklist; Enter=clear, c=cancel): " v || continue
+                is_cancel "$v" && continue
+                if [[ -z "$v" ]]; then
+                    rb_set_name=""; rb_set_dirs=""
+                elif ! is_valid_set_name "$v"; then
+                    log_warn "Invalid set name."
+                    sleep 1
+                else
+                    local _new_set_name="$v"
+                    safe_read -p "  Set Directions [src,dst comma list] (c=cancel): " v || continue
+                    is_cancel "$v" && continue
+                    if is_valid_set_dirs "$v"; then
+                        rb_set_name="$_new_set_name"; rb_set_dirs="$v"
+                    else
+                        log_warn "Invalid directions (use src and/or dst)."
+                        sleep 1
+                    fi
+                fi
+                ;;
+            20)
+                safe_read -p "  String Pattern (max 128 chars; Enter=clear, c=cancel): " v || continue
+                is_cancel "$v" && continue
+                v="$(sanitize_terminal_text "$v")"
+                if [[ -z "$v" ]]; then
+                    rb_string_pat=""; rb_string_algo=""
+                elif ((${#v} > 128)); then
+                    log_warn "String pattern exceeds 128 characters."
+                    sleep 1
+                else
+                    local _new_string_pat="$v"
+                    safe_read -p "  String Algo [bm|kmp] (Enter=bm, c=cancel): " v || continue
+                    is_cancel "$v" && continue
+                    v="${v,,}"
+                    if [[ -z "$v" ]]; then
+                        v="bm"
+                    fi
+                    if [[ "$v" =~ ^(bm|kmp)$ ]]; then
+                        rb_string_pat="$_new_string_pat"; rb_string_algo="$v"
+                    else
+                        log_warn "Algo must be bm or kmp."
+                        sleep 1
+                    fi
+                fi
+                ;;
+            21)
+                safe_read -p "  U32 Expression (e.g. 0>>18&0x3c@12>>26&0x3c=58; Enter=clear, c=cancel): " v || continue
+                is_cancel "$v" && continue
+                v="$(sanitize_terminal_text "$v")"
+                if [[ -z "$v" ]] || is_valid_u32_expr "$v"; then
+                    rb_u32="$v"
+                else
+                    log_warn "Invalid u32 expression."
+                    sleep 1
+                fi
+                ;;
+            22)
+                safe_read -p "  Packet Length [!]len[:len] (e.g. 100, :150, 100:, !200; Enter=clear, c=cancel): " v || continue
+                is_cancel "$v" && continue
+                if [[ -z "$v" ]] || is_valid_length_spec "${v#!}"; then
+                    rb_length="$v"
+                else
+                    log_warn "Invalid length spec (1-65535, optional ! prefix and range)."
+                    sleep 1
+                fi
+                ;;
+            23)
+                safe_read -p "  TTL [eq:N|gt:N|lt:N] (e.g. eq:64; Enter=clear, c=cancel): " v || continue
+                is_cancel "$v" && continue
+                v="${v,,}"
+                if [[ -z "$v" ]] || is_valid_ttl_spec "$v"; then
+                    rb_ttl="$v"
+                else
+                    log_warn "Invalid TTL spec (eq/gt/lt : 0-255)."
+                    sleep 1
+                fi
+                ;;
+            24)
+                safe_read -p "  Owner [uid:X|gid:X|pid:N|sid:N|cmd:NAME] (Enter=clear, c=cancel): " v || continue
+                is_cancel "$v" && continue
+                if [[ -z "$v" ]] || is_valid_owner_spec "$v"; then
+                    rb_owner="$v"
+                else
+                    log_warn "Invalid owner spec (uid/gid/cmd take a name or number; pid/sid numeric)."
+                    sleep 1
+                fi
                 ;;
             R)
                 rb_table="filter"; rb_chain="INPUT"; rb_mode="A"; rb_pos=""
@@ -2219,6 +2976,12 @@ menu_add_rule() {
                 rb_limit=""; rb_burst=""; rb_recent=""; rb_comment=""
                 rb_action="ACCEPT"; rb_reject_with=""; rb_log_prefix=""
                 rb_to_dest=""; rb_to_src=""; rb_to_ports=""
+                rb_set_name=""; rb_set_dirs=""; rb_string_pat=""; rb_string_algo=""
+                rb_u32=""; rb_length=""; rb_ttl=""; rb_owner=""
+                rb_masq_to_ports=""; rb_dnat_random=""; rb_log_level=""; rb_log_flags=""
+                rb_ct_kind=""; rb_ct_value=""; rb_ct_display=""
+                rb_nflog_group=""; rb_nflog_prefix=""; rb_nflog_threshold=""; rb_nflog_display=""
+                rb_queue_kind=""; rb_queue_value=""; rb_queue_bypass=""; rb_queue_display=""
                 log_info "Form reset to defaults."
                 sleep 1
                 ;;
@@ -2228,8 +2991,8 @@ menu_add_rule() {
                     sleep 1
                     continue
                 fi
-                if [[ ( -n "$rb_sport" || -n "$rb_dport" ) && ! "$rb_proto" =~ ^(tcp|udp)$ ]]; then
-                    log_warn "Protocol must be tcp or udp when Src/Dst Port is set."
+                if [[ ( -n "$rb_sport" || -n "$rb_dport" ) && ! "$rb_proto" =~ ^(tcp|udp|sctp|dccp)$ ]]; then
+                    log_warn "Protocol must be tcp, udp, sctp, or dccp when Src/Dst Port is set."
                     sleep 2
                     continue
                 fi
@@ -2246,6 +3009,9 @@ menu_add_rule() {
 
                 print_rule_summary "$preview_str"
                 if confirm "Apply this firewall rule?"; then
+                    if [[ "$rb_table" == "nat" && "$rb_action" =~ ^(DNAT|SNAT|MASQUERADE)$ ]]; then
+                        enable_ip_forward
+                    fi
                     with_mutation_lock apply_builder_rule_action \
                         "$rb_table" "$rb_mode" "$rb_pos" "$rb_chain" "$rb_action" "${RULE_ARGS[@]+"${RULE_ARGS[@]}"}"
                     pause_and_clear
@@ -2262,9 +3028,12 @@ menu_add_rule() {
 
 delete_rule_action() {
     local tbl="$1" chain="$2" rnum="$3"
-    create_snapshot "del_rule" || true
+    create_snapshot_required "del_rule" || return 1
+    local snap=""
+    snap="$(snapshot_latest_path)"
     if run_cmd iptables -t "$tbl" -D "$chain" "$rnum"; then
         log_success "Rule #${rnum} deleted from ${tbl}/${chain}."
+        run_with_rollback_timer "$snap"
     else
         log_error "Failed to delete rule #${rnum} from ${tbl}/${chain}."
         return 1
@@ -2273,12 +3042,14 @@ delete_rule_action() {
 
 menu_delete_rule() {
     ensure_iptables || { pause_and_clear; return 0; }
+    guard_frontend_conflict || { pause_and_clear; return 0; }
     clear_screen
     print_banner "DELETE FIREWALL RULE" "Remove an iptables rule by line number"
     print_status_bar
 
     local tbl="" chain="" rnum=""
-    tbl="$(select_table)" || { log_info "Cancelled."; pause_and_clear; return 0; }
+    select_table || { log_info "Cancelled."; pause_and_clear; return 0; }
+    tbl="$SELECTED_TABLE"
     if ! safe_read -p "  Chain name [default INPUT, c=cancel]: " chain || is_cancel "$chain"; then
         log_info "Cancelled."
         pause_and_clear
@@ -2330,36 +3101,56 @@ enable_ip_forward() {
 
 nat_snat_action() {
     local oif="$1" src_net="$2" to_ip="$3"
-    enable_ip_forward
-    create_snapshot "nat_snat" || true
+    create_snapshot_required "nat_snat" || return 1
+    local snap=""
+    snap="$(snapshot_latest_path)"
     local args=()
     [[ -n "$oif" ]] && args+=(-o "$oif")
     [[ -n "$src_net" ]] && args+=(-s "$src_net")
     args+=(-j SNAT --to-source "$to_ip")
-    apply_rule_idempotent nat A "" POSTROUTING "${args[@]}" && log_success "SNAT rule applied."
+    if apply_rule_idempotent nat A "" POSTROUTING "${args[@]}"; then
+        log_success "SNAT rule applied."
+        run_with_rollback_timer "$snap"
+    else
+        log_error "Failed to apply SNAT rule."
+        return 1
+    fi
 }
 
 nat_dnat_action() {
     local proto="$1" dport="$2" to_dest="$3"
-    enable_ip_forward
-    create_snapshot "nat_dnat" || true
-    apply_rule_idempotent nat A "" PREROUTING -p "$proto" --dport "$dport" -j DNAT --to-destination "$to_dest" && log_success "DNAT rule applied."
+    create_snapshot_required "nat_dnat" || return 1
+    local snap=""
+    snap="$(snapshot_latest_path)"
+    if apply_rule_idempotent nat A "" PREROUTING -p "$proto" --dport "$dport" -j DNAT --to-destination "$to_dest"; then
+        log_success "DNAT rule applied."
+        run_with_rollback_timer "$snap"
+    else
+        log_error "Failed to apply DNAT rule."
+        return 1
+    fi
 }
 
 nat_masq_action() {
     local oif="$1" src_net="$2"
-    enable_ip_forward
-    create_snapshot "nat_masq" || true
+    create_snapshot_required "nat_masq" || return 1
+    local snap=""
+    snap="$(snapshot_latest_path)"
     local args=(-o "$oif")
     [[ -n "$src_net" ]] && args+=(-s "$src_net")
     args+=(-j MASQUERADE)
-    apply_rule_idempotent nat A "" POSTROUTING "${args[@]}" && log_success "MASQUERADE rule applied."
+    if apply_rule_idempotent nat A "" POSTROUTING "${args[@]}"; then
+        log_success "MASQUERADE rule applied."
+        run_with_rollback_timer "$snap"
+    else
+        log_error "Failed to apply MASQUERADE rule."
+        return 1
+    fi
 }
 
 nat_portfwd_action() {
     local iif="$1" proto="$2" ext_port="$3" int_ip="$4" int_port="$5"
-    enable_ip_forward
-    create_snapshot "nat_portfwd" || true
+    create_snapshot_required "nat_portfwd" || return 1
     local snap=""
     snap="$(readlink -f "${BACKUP_DIR}/latest.rules" 2>/dev/null || true)"
     local pre_args=(-p "$proto" --dport "$ext_port" -j DNAT --to-destination "${int_ip}:${int_port}")
@@ -2378,16 +3169,26 @@ nat_portfwd_action() {
         return 1
     fi
     log_success "Port forwarding ${ext_port}/${proto} -> ${int_ip}:${int_port} applied."
+    run_with_rollback_timer "$snap"
 }
 
 nat_redirect_action() {
     local proto="$1" from_port="$2" to_port="$3"
-    create_snapshot "nat_redirect" || true
-    apply_rule_idempotent nat A "" PREROUTING -p "$proto" --dport "$from_port" -j REDIRECT --to-ports "$to_port" && log_success "REDIRECT rule applied."
+    create_snapshot_required "nat_redirect" || return 1
+    local snap=""
+    snap="$(snapshot_latest_path)"
+    if apply_rule_idempotent nat A "" PREROUTING -p "$proto" --dport "$from_port" -j REDIRECT --to-ports "$to_port"; then
+        log_success "REDIRECT rule applied."
+        run_with_rollback_timer "$snap"
+    else
+        log_error "Failed to apply REDIRECT rule."
+        return 1
+    fi
 }
 
 menu_nat() {
     ensure_iptables || { pause_and_clear; return 0; }
+    guard_frontend_conflict || { pause_and_clear; return 0; }
     local opt="" oif="" iif="" src_net="" to_ip="" proto="" dport="" to_dest=""
     local ext_port="" int_ip="" int_port="" from_port="" to_port="" rc=0
     while true; do
@@ -2423,7 +3224,7 @@ menu_nat() {
                 fi
                 safe_read -p "  Public SNAT IP (--to-source; c=cancel): " to_ip || continue
                 is_cancel "$to_ip" && continue
-                if [[ -z "$to_ip" ]] || ! is_valid_to_dest "$to_ip"; then
+                if [[ -z "$to_ip" || "$to_ip" == *:* ]] || ! is_valid_to_dest "$to_ip"; then
                     log_warn "Valid SNAT target IP is required."; pause_and_clear; continue
                 fi
                 echo ""
@@ -2431,7 +3232,7 @@ menu_nat() {
                 printf '    Out Interface : %s\n' "${oif:-any}"
                 printf '    Source Subnet : %s\n' "${src_net:-any}"
                 printf '    To Source     : %s\n' "$to_ip"
-                confirm "Apply SNAT rule?" && with_mutation_lock nat_snat_action "$oif" "$src_net" "$to_ip"
+                confirm "Apply SNAT rule?" && enable_ip_forward && with_mutation_lock nat_snat_action "$oif" "$src_net" "$to_ip"
                 pause_and_clear
                 ;;
             2)
@@ -2457,7 +3258,7 @@ menu_nat() {
                 printf '    Protocol       : %s\n' "$proto"
                 printf '    Inbound Port   : %s\n' "$dport"
                 printf '    To Destination : %s\n' "$to_dest"
-                confirm "Apply DNAT rule?" && with_mutation_lock nat_dnat_action "$proto" "$dport" "$to_dest"
+                confirm "Apply DNAT rule?" && enable_ip_forward && with_mutation_lock nat_dnat_action "$proto" "$dport" "$to_dest"
                 pause_and_clear
                 ;;
             3)
@@ -2476,7 +3277,7 @@ menu_nat() {
                 printf '  %sMASQUERADE Summary:%s\n' "${BOLD}" "${RESET}"
                 printf '    Out Interface : %s\n' "$oif"
                 printf '    Source Subnet : %s\n' "${src_net:-any}"
-                confirm "Apply MASQUERADE rule?" && with_mutation_lock nat_masq_action "$oif" "$src_net"
+                confirm "Apply MASQUERADE rule?" && enable_ip_forward && with_mutation_lock nat_masq_action "$oif" "$src_net"
                 pause_and_clear
                 ;;
             4)
@@ -2511,7 +3312,7 @@ menu_nat() {
                 printf '  %sPort Forwarding Summary:%s\n' "${BOLD}" "${RESET}"
                 printf '    In Interface  : %s\n' "${iif:-any}"
                 printf '    Forward Rule  : %s/%s -> %s:%s (DNAT + FORWARD ACCEPT)\n' "$ext_port" "$proto" "$int_ip" "$int_port"
-                confirm "Apply port forwarding rules?" && with_mutation_lock nat_portfwd_action "$iif" "$proto" "$ext_port" "$int_ip" "$int_port"
+                confirm "Apply port forwarding rules?" && enable_ip_forward && with_mutation_lock nat_portfwd_action "$iif" "$proto" "$ext_port" "$int_ip" "$int_port"
                 pause_and_clear
                 ;;
             5)
@@ -2555,50 +3356,69 @@ menu_nat() {
 # ------------------------------------------------------------------------------
 set_policy_action() {
     local chain="$1" policy="$2"
-    create_snapshot "policy_${chain}_${policy}" || true
+    create_snapshot_required "policy_${chain}_${policy}" || return 1
     local snap=""
     snap="$(readlink -f "${BACKUP_DIR}/latest.rules" 2>/dev/null || true)"
     run_cmd iptables -P "$chain" "$policy" || { log_error "Failed to set policy $chain -> $policy."; return 1; }
+    if [[ "$DRY_RUN" == false ]]; then
+        local policy_line=""
+        policy_line="$(iptables -S "$chain" 2>/dev/null | head -n 1 || true)"
+        if [[ "$policy_line" != "-P ${chain} ${policy}" ]]; then
+            log_error "Post-apply verification failed: expected '-P ${chain} ${policy}', got '${policy_line:-<unavailable>}'."
+            rollback_to_latest_snapshot || true
+            return 1
+        fi
+    fi
     log_success "Default policy for $chain set to $policy."
-    if [[ "$chain" == "INPUT" && "$policy" == "DROP" ]]; then
+    if [[ "$policy" == "DROP" ]]; then
         run_with_rollback_timer "$snap"
     fi
 }
 
 flush_all_tables_action() {
-    create_snapshot "flush_all" || true
-    local snap="" t
+    create_snapshot_required "flush_all" || return 1
+    local snap="" t failed=0
     snap="$(readlink -f "${BACKUP_DIR}/latest.rules" 2>/dev/null || true)"
-    for t in filter nat mangle raw; do
-        run_cmd iptables -t "$t" -F 2>/dev/null || true
-        run_cmd iptables -t "$t" -X 2>/dev/null || true
+    for t in filter nat mangle raw security; do
+        run_cmd iptables -t "$t" -F 2>/dev/null || { log_error "Failed to flush table '${t}'."; failed=1; }
+        run_cmd iptables -t "$t" -X 2>/dev/null || { log_error "Failed to delete custom chains in table '${t}'."; failed=1; }
     done
-    log_success "Flushed all rules and custom chains across filter, nat, mangle, and raw."
+    if ((failed)); then
+        log_error "Flush incomplete; offering rollback to the pre-flush snapshot."
+        run_with_rollback_timer "$snap"
+        return 1
+    fi
+    log_success "Flushed all rules and custom chains across filter, nat, mangle, raw, and security."
     run_with_rollback_timer "$snap"
 }
 
 reset_clean_action() {
-    create_snapshot "reset_clean" || true
-    local t
-    run_cmd iptables -P INPUT ACCEPT
-    run_cmd iptables -P FORWARD ACCEPT
-    run_cmd iptables -P OUTPUT ACCEPT
-    for t in filter nat mangle raw; do
-        run_cmd iptables -t "$t" -F 2>/dev/null || true
-        run_cmd iptables -t "$t" -X 2>/dev/null || true
+    create_snapshot_required "reset_clean" || return 1
+    local t failed=0
+    run_cmd iptables -P INPUT ACCEPT || { log_error "Failed to set INPUT policy to ACCEPT."; failed=1; }
+    run_cmd iptables -P FORWARD ACCEPT || { log_error "Failed to set FORWARD policy to ACCEPT."; failed=1; }
+    run_cmd iptables -P OUTPUT ACCEPT || { log_error "Failed to set OUTPUT policy to ACCEPT."; failed=1; }
+    for t in filter nat mangle raw security; do
+        run_cmd iptables -t "$t" -F 2>/dev/null || { log_error "Failed to flush table '${t}'."; failed=1; }
+        run_cmd iptables -t "$t" -X 2>/dev/null || { log_error "Failed to delete custom chains in table '${t}'."; failed=1; }
     done
-    log_success "Firewall reset to clean state (all default policies set to ACCEPT)."
+    if ((failed)); then
+        log_error "Clean reset incomplete; some operations failed (see above). Pre-reset snapshot: ${BACKUP_DIR}/latest.rules"
+        return 1
+    fi
+    log_success "Firewall reset to clean state (INPUT/FORWARD/OUTPUT=ACCEPT; filter, nat, mangle, raw, security flushed)."
 }
 
 menu_default_policy() {
     ensure_iptables || { pause_and_clear; return 0; }
+    guard_frontend_conflict || { pause_and_clear; return 0; }
     local opt="" chain="" policy="" ack="" rc=0
     while true; do
         clear_screen
         print_banner "DEFAULT POLICY & RESET" "Configure chain defaults, flush tables, or clean reset"
         print_status_bar
         echo "    1) Change default policy (INPUT / FORWARD / OUTPUT)"
-        echo "    2) Flush all rules (filter, nat, mangle, raw)"
+        echo "    2) Flush all rules (filter, nat, mangle, raw, security)"
         echo "    3) Clean reset (policies -> ACCEPT + flush all tables)"
         echo "    0) Back to Main Menu"
         print_separator
@@ -2630,13 +3450,11 @@ menu_default_policy() {
                         echo ""
                         log_error "CRITICAL WARNING: No inbound ACCEPT rule for SSH was detected in INPUT!"
                         log_error "Changing INPUT policy to DROP may immediately sever your SSH session."
-                        if [[ "$FORCE_MODE" == false ]]; then
-                            safe_read -p "  Type 'I UNDERSTAND' to proceed, or Enter to cancel: " ack || continue
-                            if [[ "$ack" != "I UNDERSTAND" ]]; then
-                                log_info "Policy change cancelled for safety."
-                                pause_and_clear
-                                continue
-                            fi
+                        safe_read -p "  Type 'I UNDERSTAND' to proceed, or Enter to cancel: " ack || continue
+                        if [[ "$ack" != "I UNDERSTAND" ]]; then
+                            log_info "Policy change cancelled for safety."
+                            pause_and_clear
+                            continue
                         fi
                     fi
                 fi
@@ -2653,8 +3471,8 @@ menu_default_policy() {
             2)
                 echo ""
                 printf '  %sFlush All Summary:%s\n' "${BOLD}" "${RESET}"
-                printf '    Tables : filter, nat, mangle, raw (rules + custom chains)\n'
-                if confirm "WARNING: Flush ALL rules across filter, nat, mangle, and raw?"; then
+                printf '    Tables : filter, nat, mangle, raw, security (rules + custom chains)\n'
+                if confirm "WARNING: Flush ALL rules across filter, nat, mangle, raw, and security?"; then
                     with_mutation_lock flush_all_tables_action
                 fi
                 pause_and_clear
@@ -2663,7 +3481,7 @@ menu_default_policy() {
                 echo ""
                 printf '  %sClean Reset Summary:%s\n' "${BOLD}" "${RESET}"
                 printf '    Policies : INPUT=ACCEPT, FORWARD=ACCEPT, OUTPUT=ACCEPT\n'
-                printf '    Tables   : Flush filter, nat, mangle, raw (+ custom chains)\n'
+                printf '    Tables   : Flush filter, nat, mangle, raw, security (+ custom chains)\n'
                 if confirm "WARNING: Reset firewall to clean ACCEPT state and delete all rules?"; then
                     with_mutation_lock reset_clean_action
                 fi
@@ -2680,17 +3498,40 @@ menu_default_policy() {
 # ------------------------------------------------------------------------------
 # 7. Distribution-Aware Persistence
 # ------------------------------------------------------------------------------
+# Restore-test a ruleset file in a private network namespace (boot simulation).
+# Returns: 0=pass, 1=restore failed, 2=no such file, 3=unshare unavailable, 4=dry-run skipped
+bootload_test_file() {
+    local file="$1" restorer="$2"
+    if [[ "$DRY_RUN" == true ]]; then
+        log_dryrun "unshare -n ${restorer} < ${file} (boot-load test, not executed)"
+        return 4
+    fi
+    if [[ ! -f "$file" ]]; then
+        return 2
+    fi
+    if ! command -v unshare >/dev/null 2>&1 || ! unshare -n true 2>/dev/null; then
+        log_warn "Boot-load test unavailable (unshare -n restricted or missing): ${file}"
+        return 3
+    fi
+    if unshare -n "$restorer" < "$file" >/dev/null 2>&1; then
+        log_success "Boot-load test passed: ${file} restores cleanly in a fresh network namespace (${restorer})."
+        return 0
+    fi
+    log_error "Boot-load test FAILED: ${file} does not restore cleanly in a fresh network namespace (${restorer})."
+    return 1
+}
+
 save_iptables_atomic() {
-    local dest="$1"
+    local dest="$1" saver="${2:-iptables-save}" restorer="${3:-iptables-restore}"
     local dest_dir tmp_file
     dest_dir="$(dirname "$dest")"
 
     if [[ "$DRY_RUN" == true ]]; then
-        log_dryrun "mkdir -p ${dest_dir} && iptables-save > ${dest} (mode 0600, atomic replace)"
+        log_dryrun "mkdir -p ${dest_dir} && ${saver} > ${dest} (mode 0600, atomic replace) && unshare -n ${restorer} < ${dest} (boot-load test)"
         return 0
     fi
 
-    if [[ -L "$dest_dir" || -L "$dest" ]]; then
+    if path_has_symlink_component "$dest"; then
         log_error "Security error: refusing to overwrite symlink path (${dest})."
         return 1
     fi
@@ -2699,35 +3540,43 @@ save_iptables_atomic() {
     tmp_file="$(umask 077 && mktemp "${dest_dir}/.iptables-save.XXXXXX")" || { log_error "Failed to create temp file in $dest_dir"; return 1; }
     chmod 600 -- "$tmp_file"
 
-    if ! iptables-save > "$tmp_file" 2>/dev/null; then
+    if ! "$saver" > "$tmp_file" 2>/dev/null; then
         rm -f -- "$tmp_file"
-        log_error "iptables-save failed."
+        log_error "${saver} failed."
         return 1
     fi
     if [[ ! -s "$tmp_file" ]]; then
         rm -f -- "$tmp_file"
-        log_error "iptables-save produced empty output; refusing to overwrite $dest."
+        log_error "${saver} produced empty output; refusing to overwrite $dest."
         return 1
     fi
-    if command -v iptables-restore >/dev/null 2>&1; then
-        if ! iptables-restore --test < "$tmp_file" 2>/dev/null; then
+    if command -v "$restorer" >/dev/null 2>&1; then
+        if ! "$restorer" --test < "$tmp_file" 2>/dev/null; then
             rm -f -- "$tmp_file"
-            log_error "Generated rules failed iptables-restore syntax check; aborting save."
+            log_error "Generated rules failed ${restorer} syntax check; aborting save."
             return 1
         fi
+    fi
+
+    local bootload_rc=0
+    bootload_test_file "$tmp_file" "$restorer" || bootload_rc=$?
+    if ((bootload_rc == 1)); then
+        rm -f -- "$tmp_file"
+        log_error "Aborting save: ${dest} left unchanged (boot-load test failed)."
+        return 1
     fi
 
     mv -f -- "$tmp_file" "$dest" || { rm -f -- "$tmp_file"; log_error "Failed to replace $dest"; return 1; }
     chmod 600 -- "$dest"
     chown root:root -- "$dest" 2>/dev/null || true
-    audit_log "EXEC" "atomic iptables-save > ${dest} (mode 0600)" || true
-    log_success "IPv4 rules saved atomically to $dest"
+    audit_log "EXEC" "atomic ${saver} > ${dest} (mode 0600)" || true
+    log_success "Rules saved atomically to $dest (${saver})"
     return 0
 }
 
 save_persistent_action() {
     log_info "Detecting persistence mechanism for distribution family: $DISTRO_FAMILY"
-    create_snapshot "pre_save" || true
+    create_snapshot_required "pre_save" || return 1
 
     case "$DISTRO_FAMILY" in
         debian)
@@ -2735,17 +3584,29 @@ save_persistent_action() {
                 run_cmd netfilter-persistent save && log_success "Rules saved via netfilter-persistent."
             else
                 save_iptables_atomic "/etc/iptables/rules.v4" || return 1
+                if command -v ip6tables-save >/dev/null 2>&1; then
+                    save_iptables_atomic "/etc/iptables/rules.v6" ip6tables-save ip6tables-restore || return 1
+                else
+                    log_warn "ip6tables-save not found; IPv6 rules not persisted."
+                fi
                 log_warn "'netfilter-persistent' is not installed."
                 log_info "Install 'iptables-persistent' so rules reload automatically on boot."
             fi
             ;;
         redhat)
             if [[ "$ACT_FIREWALLD" == true ]]; then
-                run_cmd firewall-cmd --runtime-to-permanent && log_success "firewalld runtime rules saved permanently."
-            fi
-            if [[ "$HAS_IPTABLES" == true ]]; then
+                if run_cmd firewall-cmd --runtime-to-permanent; then
+                    log_success "firewalld runtime rules saved permanently. (iptables file not written; firewalld is the active manager.)"
+                else
+                    log_error "firewall-cmd --runtime-to-permanent failed."
+                    return 1
+                fi
+            elif [[ "$HAS_IPTABLES" == true ]]; then
                 save_iptables_atomic "/etc/sysconfig/iptables" || return 1
-                if [[ "$INIT_SYSTEM" == "systemd" ]] && systemctl list-unit-files 2>/dev/null | grep -q '^iptables.service'; then
+                if command -v ip6tables-save >/dev/null 2>&1; then
+                    save_iptables_atomic "/etc/sysconfig/ip6tables" ip6tables-save ip6tables-restore || return 1
+                fi
+                if [[ "$HAS_IPTABLES_SERVICE" == true ]]; then
                     log_info "Ensure 'iptables.service' is enabled (systemctl enable iptables) for boot persistence."
                 else
                     log_warn "'iptables-services' is not installed or enabled. Rules stored in /etc/sysconfig/iptables."
@@ -2754,12 +3615,19 @@ save_persistent_action() {
             ;;
         suse)
             if [[ "$ACT_FIREWALLD" == true ]]; then
-                run_cmd firewall-cmd --runtime-to-permanent && log_success "firewalld runtime rules saved permanently."
+                if run_cmd firewall-cmd --runtime-to-permanent; then
+                    log_success "firewalld runtime rules saved permanently. (iptables file not written; firewalld is the active manager.)"
+                else
+                    log_error "firewall-cmd --runtime-to-permanent failed."
+                    return 1
+                fi
             elif command -v SuSEfirewall2 >/dev/null 2>&1; then
-                log_info "SuSEfirewall2 detected; review /etc/sysconfig/SuSEfirewall2 for boot configuration."
-            fi
-            if [[ "$HAS_IPTABLES" == true ]]; then
+                log_warn "SuSEfirewall2 is the persistence manager here; '/etc/sysconfig/iptables' was NOT written. Configure /etc/sysconfig/SuSEfirewall2 instead."
+            elif [[ "$HAS_IPTABLES" == true ]]; then
                 save_iptables_atomic "/etc/sysconfig/iptables" || return 1
+                if command -v ip6tables-save >/dev/null 2>&1; then
+                    save_iptables_atomic "/etc/sysconfig/ip6tables" ip6tables-save ip6tables-restore || return 1
+                fi
             fi
             ;;
         *)
@@ -2777,6 +3645,213 @@ save_persistent() {
     with_mutation_lock save_persistent_action
 }
 
+verify_firewall() {
+    local passed=0 warned=0 failed=0 skipped=0
+    echo ""
+    printf '  %sFirewall Verification%s\n' "${BOLD}${CYAN}" "${RESET}"
+    print_separator
+
+    passed=$((passed + 1))
+    log_success "Active backend detected: ${ACTIVE_BACKEND} (iptables variant: ${IPTABLES_VARIANT})"
+
+    if [[ "$DEADMAN_ENABLED" == true ]]; then
+        if deadman_available; then
+            passed=$((passed + 1))
+            log_success "Dead-man's switch ENABLED and systemd-run available."
+        else
+            warned=$((warned + 1))
+            log_warn "Dead-man's switch is ENABLED but systemd-run/systemd is unavailable; in-process timer only."
+        fi
+    else
+        warned=$((warned + 1))
+        log_warn "Dead-man's switch is DISABLED (menu D); only the in-process timer protects mutations."
+    fi
+
+    local tmp_rules=""
+    tmp_rules="$(mktemp 2>/dev/null || true)"
+    if [[ "$DRY_RUN" == true ]]; then
+        log_dryrun "iptables-save | iptables-restore --test (not executed)"
+        log_dryrun "nft list ruleset | nft -c -f (not executed)"
+        skipped=$((skipped + 2))
+    elif [[ -n "$tmp_rules" ]]; then
+        if [[ "$HAS_IPTABLES" == true ]] && iptables-save > "$tmp_rules" 2>/dev/null && [[ -s "$tmp_rules" ]]; then
+            if iptables-restore --test < "$tmp_rules" 2>/dev/null; then
+                passed=$((passed + 1))
+                log_success "iptables ruleset passes syntax check (iptables-restore --test)."
+            else
+                failed=$((failed + 1))
+                log_error "iptables ruleset FAILS syntax check (iptables-restore --test)!"
+            fi
+        else
+            warned=$((warned + 1))
+            log_warn "Could not capture iptables ruleset for syntax check."
+        fi
+        if [[ "$HAS_NFT" == true ]]; then
+            if nft list ruleset > "$tmp_rules" 2>/dev/null && nft -c -f "$tmp_rules" 2>/dev/null; then
+                passed=$((passed + 1))
+                log_success "nftables ruleset passes syntax check (nft -c -f)."
+            else
+                failed=$((failed + 1))
+                log_error "nftables ruleset FAILS syntax check (nft -c -f)!"
+            fi
+        fi
+        rm -f -- "$tmp_rules"
+    else
+        warned=$((warned + 1))
+        log_warn "mktemp unavailable; syntax checks skipped."
+    fi
+
+    if [[ "$DRY_RUN" == true ]]; then
+        log_dryrun "INPUT policy / SSH reachability check (not executed)"
+        skipped=$((skipped + 1))
+    elif [[ "$HAS_IPTABLES" == true ]]; then
+        local policy_line=""
+        policy_line="$(iptables -S INPUT 2>/dev/null | head -n 1 || true)"
+        if [[ "$policy_line" == "-P INPUT DROP" ]]; then
+            if check_ssh_allowed; then
+                passed=$((passed + 1))
+                log_success "INPUT policy is DROP and a verifiable SSH ACCEPT exists."
+            else
+                failed=$((failed + 1))
+                log_error "INPUT policy is DROP but no verifiable SSH ACCEPT found (lockout risk!)"
+            fi
+        elif [[ "$policy_line" == "-P INPUT ACCEPT" ]]; then
+            warned=$((warned + 1))
+            log_warn "INPUT policy is ACCEPT: no default-deny protection."
+        else
+            warned=$((warned + 1))
+            log_warn "Could not determine INPUT policy."
+        fi
+    fi
+
+    local persist_label=""
+    persist_label="$(detect_persistence_label)"
+    if [[ "$persist_label" != "unconfigured" && "$persist_label" != "unknown" ]]; then
+        passed=$((passed + 1))
+        log_success "Persistence configured: ${persist_label}"
+    else
+        warned=$((warned + 1))
+        log_warn "Persistence is unconfigured: rules will NOT survive reboot (use menu option 9 or --save)."
+    fi
+
+    # Boot-loader enablement: a saved file nobody loads at boot is not persistence.
+    if [[ "$DRY_RUN" == true ]]; then
+        log_dryrun "systemctl is-enabled <persistence-loader> (not executed)"
+        skipped=$((skipped + 1))
+    elif [[ "$INIT_SYSTEM" == "systemd" ]]; then
+        local loader_svc="" persisted_file=""
+        case "$DISTRO_FAMILY" in
+            debian)
+                [[ -f /etc/iptables/rules.v4 ]] && persisted_file="/etc/iptables/rules.v4"
+                command -v netfilter-persistent >/dev/null 2>&1 && loader_svc="netfilter-persistent"
+                ;;
+            redhat|suse)
+                if [[ "$ACT_FIREWALLD" == true ]]; then
+                    loader_svc="firewalld"
+                elif [[ "$DISTRO_FAMILY" == "redhat" && "$HAS_IPTABLES_SERVICE" == true ]]; then
+                    loader_svc="iptables"
+                    [[ -f /etc/sysconfig/iptables ]] && persisted_file="/etc/sysconfig/iptables"
+                elif [[ "$DISTRO_FAMILY" == "suse" && -f /etc/sysconfig/iptables ]]; then
+                    persisted_file="/etc/sysconfig/iptables"
+                fi
+                ;;
+        esac
+        if [[ -n "$loader_svc" ]]; then
+            if systemctl is-enabled --quiet "$loader_svc" 2>/dev/null; then
+                passed=$((passed + 1))
+                log_success "Persistence loader is enabled at boot: ${loader_svc}"
+            else
+                failed=$((failed + 1))
+                log_error "Persistence loader '${loader_svc}' is NOT enabled at boot; saved rules will not load after reboot (systemctl enable ${loader_svc})."
+            fi
+        elif [[ -n "$persisted_file" ]]; then
+            failed=$((failed + 1))
+            log_error "Persisted rules file exists (${persisted_file}) but no boot loader service was found for this system."
+        else
+            skipped=$((skipped + 1))
+            log_info "No persistence loader to check for this configuration."
+        fi
+    else
+        skipped=$((skipped + 1))
+        log_info "Non-systemd init: persistence loader enablement not checked."
+    fi
+
+    # Boot-load test: persisted rules must restore in a fresh network namespace.
+    local bl_file="" bl_restore="iptables-restore" bl_rc=0 bl_kind=""
+    for bl_kind in v4 v6; do
+        bl_file=""
+        bl_restore="iptables-restore"
+        case "$DISTRO_FAMILY" in
+            debian)
+                bl_file="/etc/iptables/rules.${bl_kind}"
+                ;;
+            redhat|suse)
+                if [[ "$ACT_FIREWALLD" != true ]]; then
+                    if [[ "$bl_kind" == "v4" ]]; then
+                        bl_file="/etc/sysconfig/iptables"
+                    else
+                        bl_file="/etc/sysconfig/ip6tables"
+                    fi
+                fi
+                ;;
+        esac
+        [[ "$bl_kind" == "v6" ]] && bl_restore="ip6tables-restore"
+        if [[ -n "$bl_file" && -f "$bl_file" ]]; then
+            bl_rc=0
+            bootload_test_file "$bl_file" "$bl_restore" || bl_rc=$?
+            case "$bl_rc" in
+                0) passed=$((passed + 1)) ;;
+                1) failed=$((failed + 1)) ;;
+                3) warned=$((warned + 1)) ;;
+                *) skipped=$((skipped + 1)) ;;
+            esac
+        else
+            skipped=$((skipped + 1))
+        fi
+    done
+
+    local latest_snap="" sum_rc=0
+    latest_snap="$(readlink -f "${BACKUP_DIR}/latest.rules" 2>/dev/null || true)"
+    if [[ -n "$latest_snap" && -f "$latest_snap" ]]; then
+        verify_snapshot_checksum "$latest_snap" || sum_rc=$?
+        case "$sum_rc" in
+            0)
+                passed=$((passed + 1))
+                log_success "Latest snapshot integrity verified: $(basename "$latest_snap")"
+                ;;
+            1)
+                failed=$((failed + 1))
+                log_error "Latest snapshot SHA-256 MISMATCH: $(basename "$latest_snap")"
+                ;;
+            2)
+                warned=$((warned + 1))
+                log_warn "Latest snapshot has no .sha256 sidecar: $(basename "$latest_snap")"
+                ;;
+            *)
+                skipped=$((skipped + 1))
+                log_warn "No SHA-256 tool available to verify latest snapshot."
+                ;;
+        esac
+    else
+        warned=$((warned + 1))
+        log_warn "No latest snapshot available for rollback."
+    fi
+
+    if command -v ip6tables-save >/dev/null 2>&1 || command -v ip6tables >/dev/null 2>&1; then
+        warned=$((warned + 1))
+        warn_ipv6_unmanaged
+    fi
+
+    print_separator
+    log_info "VERIFY SUMMARY: ${passed} passed, ${warned} warnings, ${failed} failed, ${skipped} skipped"
+    if ((failed > 0)); then
+        log_error "Verification FAILED with ${failed} critical problem(s) above."
+        return 1
+    fi
+    log_success "Verification passed. Review any warnings above."
+    return 0
+}
+
 # ------------------------------------------------------------------------------
 # 8. CLI Flags & Help
 # ------------------------------------------------------------------------------
@@ -2786,22 +3861,98 @@ show_help() {
     printf '  %sCLI Options (non-interactive):%s\n' "${BOLD}" "${RESET}"
     echo "    --list                Display current firewall rules (filter table)"
     echo "    --status              Display OS, init system, persistence, and backend status"
-    echo "    --allow <port/proto>  Quickly allow an inbound IPv4 port (e.g. --allow 22/tcp)"
+    echo "    --allow <port/proto>  Quickly allow an inbound IPv4 port (e.g. --allow 22/tcp); via active ufw/firewalld if present, else iptables"
     echo "    --rollback [file]     Roll back to latest snapshot (or a specific file)"
+    echo "    --rollback-scheduled <snapshot> <unit>  Internal: dead-man's switch job (menu D)"
     echo "    --save                Persist current rules using distro-native mechanism"
+    echo "    --verify              Read-only health check (syntax, SSH lockout, persistence, snapshot)"
     echo "    --dry-run             Simulate commands without making changes or writing logs"
-    echo "    --force               Skip interactive confirmation prompts (use with caution)"
+    echo "    --force               Skip prompts (SSH lockout guard & 60s timer still apply; overrides frontend guard)"
     echo "    -h, --help            Show this help screen"
     echo ""
     printf '  Run without options to launch the %sinteractive menu%s.\n' "${BOLD}" "${RESET}"
-    printf '  Scope: IPv4 rule editing via iptables; snapshot/rollback supports iptables & nftables.\n'
+    printf '  Scope: IPv4 rule editing via iptables only; snapshot/rollback supports iptables & nftables. firewalld/ufw are detected-only and block live iptables edits while active.\n'
 }
 
+frontend_for_allow() {
+    if [[ "$ACT_UFW" == true && "$ACT_FIREWALLD" == true ]]; then
+        case "$ACTIVE_BACKEND" in
+            ufw) printf 'ufw\n' ;;
+            *) printf 'firewalld\n' ;;
+        esac
+    elif [[ "$ACT_UFW" == true ]]; then
+        printf 'ufw\n'
+    elif [[ "$ACT_FIREWALLD" == true ]]; then
+        printf 'firewalld\n'
+    fi
+}
+
+cli_allow_ufw_action() {
+    local port="$1" proto="$2"
+    create_snapshot "cli_allow_ufw_${port}_${proto}" || true
+    if run_cmd ufw allow "${port}/${proto}"; then
+        if [[ "$DRY_RUN" == true ]]; then
+            log_dryrun "ufw: inbound port ${port}/${proto} would be allowed (simulated)."
+            return 0
+        fi
+        if ufw status 2>/dev/null | grep -Eq "^${port}/${proto}([[:space:]]|$)"; then
+            log_success "ufw: inbound port ${port}/${proto} allowed (verified in 'ufw status')."
+            return 0
+        fi
+        log_warn "ufw allow reported success but '${port}/${proto}' was not found in 'ufw status' output; review manually."
+        return 1
+    fi
+    log_error "Failed to allow port ${port}/${proto} via ufw."
+    return 1
+}
+
+cli_allow_firewalld_action() {
+    local port="$1" proto="$2"
+    create_snapshot "cli_allow_firewalld_${port}_${proto}" || true
+    local runtime_rc=0 permanent_rc=0
+    run_cmd firewall-cmd --add-port="${port}/${proto}" || runtime_rc=$?
+    if ((runtime_rc != 0)); then
+        log_error "firewalld: failed to add ${port}/${proto} (runtime, default zone)."
+        return 1
+    fi
+    run_cmd firewall-cmd --permanent --add-port="${port}/${proto}" || permanent_rc=$?
+    if ((permanent_rc != 0)); then
+        log_error "firewalld: runtime rule added but permanent save failed; port will not survive reload/reboot. Remove runtime rule with: firewall-cmd --remove-port=${port}/${proto}"
+        return 1
+    fi
+    if [[ "$DRY_RUN" == true ]]; then
+        log_dryrun "firewalld: inbound port ${port}/${proto} would be allowed (runtime + permanent, default zone; simulated)."
+        return 0
+    fi
+    if firewall-cmd --query-port="${port}/${proto}" >/dev/null 2>&1 && firewall-cmd --permanent --query-port="${port}/${proto}" >/dev/null 2>&1; then
+        log_success "firewalld: inbound port ${port}/${proto} allowed (runtime + permanent, default zone; verified)."
+        return 0
+    fi
+    log_warn "firewalld add reported success but --query-port verification failed; review with: firewall-cmd --list-ports"
+    return 1
+}
+
+# CLI --allow is exempt from the confirm-timer by design: a single additive,
+# verified rule with a deterministic exit code for automation.
 cli_allow_port_action() {
     local port="$1" proto="$2"
-    create_snapshot "cli_allow_${port}_${proto}" || true
+    create_snapshot_required "cli_allow_${port}_${proto}" || return 1
+    if [[ "$DRY_RUN" == false ]]; then
+        local _existing_rules _existing_line
+        _existing_rules="$(iptables -S INPUT 2>/dev/null || true)"
+        while IFS= read -r _existing_line; do
+            if [[ "$_existing_line" =~ ^-A\ INPUT\ -j\ (DROP|REJECT)( |$) ]]; then
+                log_warn "Appended ACCEPT may be shadowed by an existing DROP/REJECT rule in INPUT; review rule order."
+                break
+            fi
+        done <<< "$_existing_rules"
+    fi
     if apply_rule_idempotent filter A "" INPUT -p "$proto" --dport "$port" -j ACCEPT; then
-        log_success "Inbound port ${port}/${proto} allowed on INPUT."
+        if [[ "$DRY_RUN" == true ]]; then
+            log_dryrun "Inbound port ${port}/${proto} would be allowed on INPUT (simulated)."
+        else
+            log_success "Inbound port ${port}/${proto} allowed on INPUT."
+        fi
         return 0
     fi
     log_error "Failed to allow port ${port}/${proto}."
@@ -2820,8 +3971,21 @@ cli_allow_port() {
         log_error "Port out of valid range (1-65535): $port"
         exit 1
     fi
-    ensure_iptables || exit 1
-    with_mutation_lock cli_allow_port_action "$port" "$proto"
+    local frontend=""
+    frontend="$(frontend_for_allow)"
+    case "$frontend" in
+        ufw)
+            with_mutation_lock cli_allow_ufw_action "$port" "$proto"
+            ;;
+        firewalld)
+            with_mutation_lock cli_allow_firewalld_action "$port" "$proto"
+            ;;
+        *)
+            ensure_iptables || exit 1
+            guard_frontend_conflict || exit 1
+            with_mutation_lock cli_allow_port_action "$port" "$proto"
+            ;;
+    esac
 }
 
 # ------------------------------------------------------------------------------
@@ -2833,6 +3997,11 @@ main_menu() {
         clear_screen
         print_banner "LINUX FIREWALL MANAGER v${SCRIPT_VERSION}" "Interactive Firewall & NAT Administration CLI"
         print_status_bar
+        local dms_menu_label="OFF"
+        if [[ "$DEADMAN_ENABLED" == true ]]; then
+            dms_menu_label="ON"
+            deadman_available || dms_menu_label="ON (unavailable)"
+        fi
         echo "    1) Firewall Status & Backend Detection"
         echo "    2) Backend Conflict Management / Selection"
         echo "    3) Tables & Chains (filter / nat / mangle / raw / security)"
@@ -2842,12 +4011,13 @@ main_menu() {
         echo "    7) Default Policy, Flush & Clean Reset"
         echo "    8) Snapshot & Rollback Manager"
         echo "    9) Save Rules Permanently (Persistence)"
+        echo "    D) Dead-man's Switch (external auto-rollback): ${dms_menu_label}"
         echo "    ?) Help & CLI Usage Summary"
         echo "    0) Exit"
         print_separator
 
         rc=0
-        safe_read -p "  Select an option [0-9/?]: " choice || rc=$?
+        safe_read -p "  Select an option [0-9/?/D]: " choice || rc=$?
         if ((rc != 0)) || is_exit_choice "$choice"; then
             echo ""
             log_info "Goodbye!"
@@ -2878,6 +4048,37 @@ main_menu() {
                 fi
                 pause_and_clear "Press [Enter] to return to the main menu..."
                 ;;
+            D|d)
+                clear_screen
+                print_banner "DEAD-MAN'S SWITCH" "External auto-rollback job (systemd-run)"
+                print_status_bar
+                show_deadman_status
+                echo ""
+                if [[ "$DEADMAN_ENABLED" == true ]]; then
+                    if confirm "Disable the dead-man's switch? (in-process timer still applies)"; then
+                        DEADMAN_ENABLED=false
+                        if save_deadman_state; then
+                            if [[ "$DRY_RUN" == true ]]; then
+                                log_dryrun "Dead-man's switch would be DISABLED (not saved in dry-run)."
+                            else
+                                log_success "Dead-man's switch DISABLED and saved."
+                            fi
+                        fi
+                    fi
+                else
+                    if confirm "Enable the dead-man's switch? (external rollback job on confirm-timer)"; then
+                        DEADMAN_ENABLED=true
+                        if save_deadman_state; then
+                            if [[ "$DRY_RUN" == true ]]; then
+                                log_dryrun "Dead-man's switch would be ENABLED (not saved in dry-run)."
+                            else
+                                log_success "Dead-man's switch ENABLED and saved."
+                            fi
+                        fi
+                    fi
+                fi
+                pause_and_clear "Press [Enter] to return to the main menu..."
+                ;;
             "?"|h|H|help|HELP)
                 clear_screen
                 show_help
@@ -2905,7 +4106,7 @@ set_action() {
 
 main() {
     check_bash_version
-    local action_arg=""
+    local action_arg="" action_arg2=""
 
     while (($# > 0)); do
         case "$1" in
@@ -2914,6 +4115,7 @@ main() {
             --list)    set_action "list"; shift ;;
             --status)  set_action "status"; shift ;;
             --save)    set_action "save"; shift ;;
+            --verify)  set_action "verify"; shift ;;
             --rollback)
                 set_action "rollback"
                 if [[ -n "${2:-}" && "${2}" != --* ]]; then
@@ -2921,6 +4123,16 @@ main() {
                     shift
                 fi
                 shift
+                ;;
+            --rollback-scheduled)
+                set_action "rollback-scheduled"
+                if [[ -z "${2:-}" || -z "${3:-}" ]]; then
+                    log_error "--rollback-scheduled requires <snapshot> <unit> arguments."
+                    exit 1
+                fi
+                action_arg="$2"
+                action_arg2="$3"
+                shift 2
                 ;;
             --allow)
                 set_action "allow"
@@ -2945,14 +4157,17 @@ main() {
     setup_signal_traps
     detect_environment
     init_dirs
+    load_deadman_state
     detect_firewalls
 
     case "$ACTION" in
         list)     ensure_iptables && print_iptables_table filter ;;
         status)   show_firewall_status ;;
         allow)    cli_allow_port "$action_arg" ;;
-        rollback) with_mutation_lock rollback_snapshot "$action_arg" ;;
+        rollback) guard_frontend_conflict && with_mutation_lock rollback_snapshot "$action_arg" ;;
+        rollback-scheduled) with_mutation_lock scheduled_rollback_action "$action_arg" "$action_arg2" ;;
         save)     save_persistent ;;
+        verify)   verify_firewall ;;
         "")       main_menu ;;
     esac
 }
