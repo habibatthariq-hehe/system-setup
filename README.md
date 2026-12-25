@@ -4,92 +4,80 @@
 [![Shell - Bash](https://img.shields.io/badge/Shell-Bash-4EAA25?logo=gnu-bash&logoColor=white)](#)
 [![Status - Active](https://img.shields.io/badge/Status-Active-success)](#)
 
-A modular collection of interactive Bash scripts designed to automate Linux system provisioning, post-installation tasks, network service deployments, and terminal environment setups. Some script maybe contain some bug and error cause it's still on development and testing, please backup your configuration before using it.
+A modular collection of interactive Bash scripts for Linux system and network administration — VPN, DNS/DHCP, NAT, SSH, mail, and certificate management.
+
+> **Work in progress.** This is an actively developed personal toolkit. Some modules are incomplete or may contain bugs, and interfaces/options can change between commits.
+>
+> **AI-assisted reminder:** These scripts were built with the help of an AI coding agent and have **not** been professionally audited. Always read a script before running it as root, test it on a non-production machine, and back up your configuration first. Use them at your own risk.
 
 ---
 
 ## ⚡ Quick Start
 
-### 1. Interactive Menu (Recommended)
-Launch the central menu to run any configuration or installer interactively:
-
 ```bash
 git clone https://github.com/habibatthariq-hehe/system-setup.git
 cd system-setup
+
+# Launch the central interactive menu
 sudo bash module/linux/main-linux.sh
-```
 
-### 2. Standalone Execution
-Every module can also be executed directly on its own without going through the main menu:
-
-```bash
-# Setup WireGuard VPN
-sudo bash module/linux/networking/wireguard.sh
-
-# Configure NAT Gateway
+# Or run a module directly (most reliable path right now)
 sudo bash module/linux/networking/nat.sh
-
-# Setup ISC-DHCP Server
-sudo bash module/linux/networking/dhcp-setup.sh
-
-# Configure Static IP
-sudo bash module/linux/networking/static-ip-setup.sh
-
-# Install ZSH + Oh-My-Zsh + Powerlevel10k
-bash module/linux/installer/zsh-install.sh
 ```
+
+> **Note:** The menu (`main-linux.sh`) dispatches to every module under `module/linux/networking/` — or run any script there directly, e.g. `sudo bash module/linux/networking/nat.sh`.
 
 ---
 
-## 📦 Modules Overview
+## 🌐 Networking Modules (`module/linux/networking/`)
 
-### 🌐 Networking & Server Services (`module/linux/networking/`)
+The newest additions — `kea-dhcp-setup.sh`, `mail.sh`, and `root-cert.sh` — are still being hardened.
 
-| Script | Description | Highlights |
-| :--- | :--- | :--- |
-| **`wireguard.sh`** | WireGuard VPN Setup & Management | Interactive server/client setup, key generation, peer management, and interface controls. |
-| **`nat.sh`** | NAT Gateway & Packet Forwarding | Supports `nftables` & `iptables`, interface auto-detection, reboot persistence, and `--rollback`. |
-| **`dhcp-setup.sh`** | ISC-DHCP Server Configuration | Guided wizard for subnet pools, interfaces, gateways, DNS forwarders, and syntax validation. |
-| **`dns-setup.sh`** | BIND9 & Dnsmasq DNS Server | Internet resolve-only caching mode, forward/reverse zones, and syntax checking. |
-| **`static-ip-setup.sh`** | Static IP Configuration | Automated interface IP setup, config backup, and `--dry-run` testing. |
-| **`ssh.sh`** | SSH Hardening & Key Management | Key pair generation, target deployment via `ssh-copy-id`, and rollback support. |
-| **`hostname-setup.sh`** | System Hostname Tool | Quick interactive tool to view and change the system hostname. |
-| **`webmail.sh`** | Mail Server Setup | Automated deployment for Postfix, Dovecot, and Roundcube webmail. |
+| Script | Purpose |
+| :--- | :--- |
+| **`dhcp-setup.sh`** | Interactive ISC DHCP server wizard: subnets, pools, interfaces, and options. |
+| **`kea-dhcp-setup.sh`** | ISC Kea DHCPv4/DHCPv6 manager: subnets, reservations, interfaces, leases, service control, firewall rules, and auto-rollback. |
+| **`dns-setup.sh`** | BIND9 DNS: caching/forwarder mode, forward & reverse zones, PTR records, and zone audit/verify. (BIND9 only; dnsmasq support removed.) |
+| **`nat.sh`** | NAT gateway & packet forwarding via `nftables`/`iptables`, with persistence and rollback. |
+| **`static-ip-setup.sh`** | Static IP configuration with config backup and `--dry-run`. |
+| **`ssh.sh`** | SSH hardening & key management: keypair generation, deployment, `--dry-run`, and `--rollback`. |
+| **`hostname-setup.sh`** | View and change the system hostname. |
+| **`wireguard.sh`** | WireGuard VPN server/client setup, peer management, and key generation. |
+| **`webmail.sh`** | All-in-one mail server: Postfix + Dovecot + Roundcube, with backups and dry-run. |
+| **`mail.sh`** | Postfix + Dovecot mail setup with transactional backups, atomic writes, `--dry-run`, and `--status`. (In progress alongside `webmail.sh`.) |
+| **`root-cert.sh`** | OpenSSL CA & certificate automation: root/intermediate CA, server/client certs, CRL, PKCS#12, trust-store install, `--dry-run`, and `--rollback`. |
 
-### 🎨 Desktop & Environment (`module/linux/installer/`)
+> The former `installer/` collection (ZSH/Oh-My-Zsh, Nerd Fonts, browser installer) was removed to keep the repo focused. It may be re-added later as a separate module.
 
-| Script | Description | Highlights |
-| :--- | :--- | :--- |
-| **`zsh-install.sh`** | ZSH + Oh-My-Zsh + Powerlevel10k | Installs ZSH, syntax highlighting, autosuggestions, fonts, and sets default shell (with `--rollback`). |
-| **`font.sh`** | MesloLGS Nerd Font Installer | Downloads required fonts for Powerlevel10k terminal icons and updates font cache. |
-| **`browser.sh`** | Web Browser Installer | One-click installation for popular web browsers across `apt`, `dnf`, and `yum`. |
-| **`webmail.sh`** | Webmail Client | Webmail client installer component. |
+---
 
-### 📁 Config Templates (`config/`)
+## 📁 Config Templates (`config/`)
 
-- **`deb-*-sources.list`**: Ready-to-use repository mirror lists for Debian 10 (Buster), 11 (Bullseye), 12 (Bookworm), and 13 (Trixie).
-- **`dhcp.conf`**: Baseline ISC-DHCP server configuration template.
-- **`named.conf.options`**: BIND9 DNS server forwarding and access control template.
-- **`1.db.lks.id`**: Sample DNS forward and reverse zone file.
+- **`deb-10-sources.list` … `deb-13-sources.list`** — Debian mirror lists for Buster, Bullseye, Bookworm, and Trixie.
+- **`dhcp.conf`** — Baseline ISC DHCP server configuration template.
+- **`named.conf.options`** — BIND9 forwarder and access-control template.
+- **`db.lks.id.conf`** — Sample DNS forward/reverse zone file.
+- **`nat-iptables.txt`** — Reference iptables/NAT rules.
 
 ---
 
 ## 🛡️ Safety & Rollback Support
 
-Many scripts in this repository include built-in safety mechanisms:
-- **Rollback**: Revert changes made by scripts using the `--rollback` flag:
-  ```bash
-  sudo bash module/linux/networking/nat.sh --rollback
-  bash module/linux/installer/zsh-install.sh --rollback
-  ```
-- **Status Inspection**: Check active configurations using `--status` where supported:
-  ```bash
-  sudo bash module/linux/networking/nat.sh --status
-  ```
-- **Dry-Run Mode**: Preview changes before executing them using `--dry-run`:
-  ```bash
-  sudo bash module/linux/networking/static-ip-setup.sh --dry-run
-  ```
+Several scripts support non-destructive flags where implemented. Check each script's header or run it with `--help`, since support varies.
+
+```bash
+# Preview changes without applying them
+sudo bash module/linux/networking/root-cert.sh --dry-run
+sudo bash module/linux/networking/static-ip-setup.sh --dry-run
+
+# Undo changes recorded by a script
+sudo bash module/linux/networking/nat.sh --rollback
+sudo bash module/linux/networking/root-cert.sh --rollback
+
+# Show currently applied state (where supported)
+sudo bash module/linux/networking/nat.sh --status
+sudo bash module/linux/networking/mail.sh --status
+```
 
 ---
 
@@ -97,44 +85,48 @@ Many scripts in this repository include built-in safety mechanisms:
 
 ```
 system-setup/
-├── config/                      # Sample configurations & repository lists
-│   ├── deb-10-sources.list      # Debian 10 (Buster) sources
-│   ├── deb-11-sources.list      # Debian 11 (Bullseye) sources
-│   ├── deb-12-sources.list      # Debian 12 (Bookworm) sources
-│   ├── deb-13-sources.list      # Debian 13 (Trixie) sources
-│   ├── dhcp.conf                # ISC-DHCP configuration template
-│   ├── named.conf.options       # BIND9 options template
-│   └── 1.db.lks.id              # Sample DNS zone configuration
+├── config/                     # Templates & repository mirror lists
+│   ├── deb-10-sources.list
+│   ├── deb-11-sources.list
+│   ├── deb-12-sources.list
+│   ├── deb-13-sources.list
+│   ├── dhcp.conf
+│   ├── named.conf.options
+│   ├── db.lks.id.conf
+│   └── nat-iptables.txt
 ├── module/
 │   └── linux/
-│       ├── main-linux.sh        # Interactive central dispatcher
-│       ├── installer/           # Environment & software installers
-│       │   ├── browser.sh       # Web browser installer
-│       │   ├── font.sh          # Nerd font downloader
-│       │   ├── webmail.sh       # Mail & Roundcube setup
-│       │   └── zsh-install.sh   # ZSH + OMZ + P10k installer
-│       └── networking/          # Network service configuration tools
-│           ├── dhcp-setup.sh    # ISC-DHCP interactive wizard
-│           ├── dns-setup.sh     # BIND9 / Dnsmasq setup
-│           ├── hostname-setup.sh# Hostname configuration
-│           ├── nat.sh           # NAT & packet forwarding (nftables/iptables)
-│           ├── ssh.sh           # SSH keys & server configuration
-│           ├── static-ip-setup.sh# Static IP configuration tool
-│           ├── webmail.sh       # Webmail server setup
-│           └── wireguard.sh     # WireGuard VPN manager
+│       ├── main-linux.sh       # Interactive menu / dispatcher
+│       └── networking/         # Networking & server modules
+│           ├── dhcp-setup.sh
+│           ├── kea-dhcp-setup.sh
+│           ├── dns-setup.sh
+│           ├── nat.sh
+│           ├── static-ip-setup.sh
+│           ├── ssh.sh
+│           ├── hostname-setup.sh
+│           ├── wireguard.sh
+│           ├── webmail.sh
+│           ├── mail.sh
+│           └── root-cert.sh
+├── tests/                      # Early smoke tests (work in progress)
+│   └── firewall-dry-run.sh
+├── AGENTS.md                   # Agent / scripting guidelines
 └── README.md
 ```
+
+The `tests/` directory is just getting started: coverage is minimal, and `firewall-dry-run.sh` is an early smoke test that targets a `firewall.sh` module still in development.
 
 ---
 
 ## 📋 Prerequisites
 
-- **Operating System**: Linux (Debian, Ubuntu, Fedora, RHEL, CentOS, or compatible distributions)
-- **Privileges**: Root or `sudo` access for system and networking configurations
-- **Dependencies**: `bash`, `curl`, `wget`, `git`
+- **Operating System:** Linux — Debian/Ubuntu, RHEL/Rocky/Alma/CentOS/Fedora, or openSUSE/SUSE families.
+- **Privileges:** root or `sudo` for networking and server modules.
+- **Dependencies:** `bash`, `curl`, `wget`, `git`; individual modules may also use `jq`, `openssl`, `nftables`, or `iptables`.
 
 ---
 
 ## 📄 License & Notes
 
-Maintained for personal system administration, server provisioning, and lab automation workflows. Adapt and customize as needed for your own environment.
+Maintained for personal system administration, server provisioning, and lab automation — adapt and customize as needed. Remember: the scripts are AI-assisted and not professionally audited, so review and test before relying on them in production.
