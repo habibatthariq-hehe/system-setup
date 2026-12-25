@@ -1,1 +1,46 @@
-.commamdcode
+# Secrets & credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.cer
+id_rsa*
+id_ed25519*
+*.kdbx
+.gnupg/
+*secret*
+*credentials*
+
+# Cache & tool/editor state
+.cache/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+node_modules/
+*.log
+*.bak*
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+.commandcode/
+.opencode/
+
+# Testing
+tests/
+test-results/
+test-output/
+playwright-report/
+coverage/
+htmlcov/
+.coverage
+*.test
