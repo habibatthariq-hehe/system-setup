@@ -14,6 +14,8 @@
 #   * Authoritative Local LAN Forward & Reverse (PTR) Zone management
 #     (including Setup New Zone inside Manage Existing Zones)
 #   * Full record management (A, AAAA, CNAME, MX, TXT, SRV, NS, PTR) + PTR sync
+#   * Consistency audit (A<->PTR mismatches, duplicates, CNAME conflicts),
+#     verify-after-change via dig @127.0.0.1, and validate-all-zones doctor
 #   * Automated syntax validation (named-checkconf, named-checkzone)
 #   * Transactional backup & automatic/manual rollback with flock concurrency lock
 #   * Atomic config & zone file writes (temp file + serial bump + validate + rename)
@@ -22,7 +24,7 @@
 #   * Clean interactive navigation (pause + clear screen, showing active menu only)
 # ==============================================================================
 
-SCRIPT_VERSION="3.2.0"
+SCRIPT_VERSION="3.3.0"
 
 set -euo pipefail
 
@@ -3400,6 +3402,376 @@ zone_ptr_remove() {
     return 0
 }
 
+# Add a PTR record directly to a reverse (*.in-addr.arpa) zone: <last-octet> PTR <target>.
+# Assumes a /24 reverse zone (single-octet owners), matching zone_ptr_sync/Remove PTR.
+_zone_add_ptr_record() {
+    local sel_zone="$1" sel_file="$2"
+    txn_begin || return 0
+    local ptr_octet="" ptr_target=""
+    if ! prompt_validated "  Last octet for the PTR record (0-255, or 'c' to cancel): " ptr_octet \
+            is_valid_octet "Invalid octet (0-255 expected, no leading zeros)."; then
+        txn_abort_quiet
+        [ "${_READ_EOF:-0}" -eq 1 ] && return 0
+        log_info "Add PTR record cancelled."
+        return 0
+    fi
+    if ! prompt_validated "  PTR target hostname (e.g. mail-01.corp.local, or 'c' to cancel): " ptr_target \
+            is_valid_dns_target "Invalid target hostname."; then
+        txn_abort_quiet
+        [ "${_READ_EOF:-0}" -eq 1 ] && return 0
+        log_info "Add PTR record cancelled."
+        return 0
+    fi
+    ptr_target="${ptr_target%.}"
+    backup_file "$sel_file" || { txn_rollback; return 0; }
+    local ptmp="" ptmp_new="" ptr_target_esc=""
+    if ! make_tmp_for "$sel_file" ptmp || ! make_tmp_for "$sel_file" ptmp_new || ! cp "$sel_file" "$ptmp"; then
+        txn_rollback
+        return 0
+    fi
+    ptr_target_esc="$(_ere_escape "$ptr_target")"
+    grep -viE "^[[:space:]]*${ptr_octet}[[:space:]]+IN[[:space:]]+PTR[[:space:]]+${ptr_target_esc}\.?[[:space:]]*$" "$ptmp" > "$ptmp_new" 2>/dev/null || {
+        local grc=$?
+        if [ "$grc" -eq 1 ]; then : > "$ptmp_new"; else cp "$ptmp" "$ptmp_new"; fi
+    }
+    echo "${ptr_octet}    IN      PTR     ${ptr_target}." >> "$ptmp_new"
+    if ! _zone_install_editedtmp "$ptmp_new" "$sel_zone" "$sel_file"; then
+        txn_rollback
+        return 0
+    fi
+    log_success "Added PTR record: ${ptr_octet}.${sel_zone} -> ${ptr_target}."
+    if ! _reload_bind9_for_zones; then
+        txn_rollback
+        return 0
+    fi
+    txn_commit
+    _verify_ptr_record "$sel_zone" "$ptr_octet" "$ptr_target" || true
+    return 0
+}
+
+# Remove PTR record(s) for a last octet from a reverse (*.in-addr.arpa) zone.
+_zone_remove_ptr_record() {
+    local sel_zone="$1" sel_file="$2"
+    txn_begin || return 0
+    local del_octet=""
+    if ! prompt_validated "  Last octet to remove (0-255, or 'c' to cancel): " del_octet \
+            is_valid_octet "Invalid octet (0-255 expected, no leading zeros)."; then
+        txn_abort_quiet
+        [ "${_READ_EOF:-0}" -eq 1 ] && return 0
+        log_info "Remove PTR record cancelled."
+        return 0
+    fi
+    local ptr_matches="" ptr_del_csv="" _ln="" _own="" _rd="" _raw=""
+    ptr_matches="$(_zone_match_records "$sel_file" "$del_octet" "PTR")"
+    if [ -z "$ptr_matches" ]; then
+        log_warn "No PTR record for octet ${del_octet} found; nothing removed."
+        txn_abort_quiet
+        return 0
+    fi
+    while IFS=$'\t' read -r _ln _own _rd _raw; do
+        [ -n "$_ln" ] || continue
+        ptr_del_csv="${ptr_del_csv:+${ptr_del_csv},}${_ln}"
+    done <<< "$ptr_matches"
+    backup_file "$sel_file" || { txn_rollback; return 0; }
+    local rtmp2=""
+    if ! make_tmp_for "$sel_file" rtmp2; then
+        txn_rollback
+        return 0
+    fi
+    if ! _zone_delete_lines "$sel_file" "$rtmp2" "$ptr_del_csv"; then
+        log_error "Failed to update reverse zone file."
+        txn_rollback
+        return 0
+    fi
+    if ! _zone_install_editedtmp "$rtmp2" "$sel_zone" "$sel_file"; then
+        txn_rollback
+        return 0
+    fi
+    log_success "Removed PTR record(s) for octet ${del_octet}."
+    if ! _reload_bind9_for_zones; then
+        txn_rollback
+        return 0
+    fi
+    txn_commit
+    return 0
+}
+
+# ----------------------------- Verify After Change ------------------------------
+# Confirm the running server (127.0.0.1) actually answers as expected after a
+# reload. Non-fatal: a mismatch warns (file may be correct but not yet loaded).
+
+_norm_name() {
+    printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]' | sed 's/\.$//'
+}
+
+_verify_dns_answer() {
+    local qname="$1" qtype="$2" expected="$3"
+    if ! command -v dig &>/dev/null; then
+        log_warn "Verify skipped for ${qname} ${qtype}: 'dig' not found (install dnsutils/bind-utils)."
+        return 0
+    fi
+    local exp_norm="" out="" line="" attempt=1
+    exp_norm="$(_norm_name "$expected")"
+    while [ "$attempt" -le 3 ]; do
+        out="$(dig @127.0.0.1 "$qname" "$qtype" +short +time=2 +tries=1 2>/dev/null || true)"
+        while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            if [ "$(_norm_name "$line")" = "$exp_norm" ]; then
+                log_success "Verified via 127.0.0.1: ${qname} ${qtype} -> ${expected}"
+                return 0
+            fi
+        done <<< "$out"
+        [ "$attempt" -lt 3 ] && sleep 1
+        attempt=$((attempt+1))
+    done
+    local got=""
+    got="$(printf '%s' "$out" | head -n 1)"
+    log_warn "Verify FAILED: ${qname} ${qtype} expected '${expected}', got '${got:-<no answer>}' via 127.0.0.1. Check: journalctl -u ${BIND_SERVICE} -n 30"
+    return 1
+}
+
+# Normalize a record owner to an FQDN (no trailing dot) within ZONE.
+_owner_fqdn() {
+    local owner_lc="" zone_lc=""
+    owner_lc="$(_norm_name "$1")"
+    zone_lc="$(_norm_name "$2")"
+    if [ "$owner_lc" = "@" ]; then
+        printf '%s' "$zone_lc"
+    else
+        case "$owner_lc" in
+            *"$zone_lc") printf '%s' "$owner_lc" ;;
+            *)           printf '%s.%s' "$owner_lc" "$zone_lc" ;;
+        esac
+    fi
+}
+
+_verify_record() {
+    local rhost="$1" rzone="$2" rtype="$3" rexpected="$4"
+    _verify_dns_answer "$(_owner_fqdn "$rhost" "$rzone")" "$rtype" "$rexpected"
+}
+
+_verify_ptr_record() {
+    local rev_zone="$1" octet="$2" target="$3"
+    _verify_dns_answer "${octet}.${rev_zone}" PTR "$target"
+}
+
+_list_contains() {
+    local list_str="${1:-}" needle="${2:-}" w=""
+    for w in $list_str; do
+        [ "$w" = "$needle" ] && return 0
+    done
+    return 1
+}
+
+# ----------------------------- Consistency Audit --------------------------------
+# Read-only cross-check of all registered zones: A records without PTR,
+# PTRs without a matching A, duplicate records/IPs, and CNAME conflicts.
+
+audit_zones_bind9() {
+    print_separator
+    echo -e "${BOLD}  Consistency Audit — forward/reverse zones${RESET}"
+    print_separator
+
+    local zones_list=""
+    zones_list="$(list_registered_zones)"
+    if [ -z "$zones_list" ]; then
+        log_warn "No zones registered yet; nothing to audit."
+        return 0
+    fi
+
+    local -a _anames=() _afiles=()
+    local zname="" zfile=""
+    declare -A rev_registered=()
+    local missing_files=0
+    while IFS=$'\t' read -r zname zfile; do
+        [ -n "$zname" ] || continue
+        [ -n "$zfile" ] || zfile="${ZONES_DB_DIR}/db.${zname}"
+        _anames+=("$zname"); _afiles+=("$zfile")
+        is_reverse_zone_name "$zname" && rev_registered["$(_norm_name "$zname")"]=1
+        if [ ! -f "$zfile" ]; then
+            log_error "Missing zone file for '${zname}': ${zfile}"
+            missing_files=$((missing_files+1))
+        fi
+    done <<< "$zones_list"
+
+    declare -A a_ips_by_host=() hosts_by_ip=() ptrs_by_ip=() seen_rec=() cname_owner=() owner_types=()
+    local missing_ptr=0 orphan_ptr=0 dup_rec=0 dup_ip=0 cname_conf=0 skipped=0
+    local zi=0 rtype="" owner="" rdata="" owner_lc="" rdata_lc="" fqdn="" ip="" target=""
+    local r1="" r2="" r3="" rbase=""
+    for (( zi=0; zi<${#_anames[@]}; zi++ )); do
+        zname="${_anames[$zi]}"; zfile="${_afiles[$zi]}"
+        [ -f "$zfile" ] || continue
+        while IFS=$'\t' read -r rtype owner rdata; do
+            [ -n "$rtype" ] || continue
+            owner_lc="$(_norm_name "$owner")"
+            rdata_lc="$(_norm_name "$rdata")"
+            local dupkey="${zname}|${owner_lc}|${rtype}|${rdata_lc}"
+            if [ -n "${seen_rec[$dupkey]:-}" ]; then
+                log_warn "Duplicate record in ${zname}: ${owner} ${rtype} ${rdata}"
+                dup_rec=$((dup_rec+1))
+            else
+                seen_rec["$dupkey"]=1
+            fi
+            owner_types["${zname}|${owner_lc}"]="${owner_types["${zname}|${owner_lc}"]:-} ${rtype}"
+            [ "$rtype" = "CNAME" ] && cname_owner["${zname}|${owner_lc}"]=1
+
+            if is_reverse_zone_name "$zname"; then
+                [ "$rtype" = "PTR" ] || continue
+                if ! is_valid_octet "$owner_lc"; then
+                    skipped=$((skipped+1))
+                    continue
+                fi
+                rbase="${zname%.in-addr.arpa}"
+                IFS='.' read -r r3 r2 r1 <<< "$rbase"
+                if ! is_valid_octet "$r1" || ! is_valid_octet "$r2" || ! is_valid_octet "$r3"; then
+                    skipped=$((skipped+1))
+                    continue
+                fi
+                ip="${r1}.${r2}.${r3}.${owner_lc}"
+                target="$(_norm_name "${rdata%%[[:space:]]*}")"
+                _list_contains "${ptrs_by_ip[$ip]:-}" "$target" || ptrs_by_ip["$ip"]="${ptrs_by_ip[$ip]:-} ${target}"
+            else
+                [ "$rtype" = "A" ] || continue
+                case "$owner_lc" in @|\*|\*.*) skipped=$((skipped+1)); continue ;; esac
+                ip="${rdata%%[[:space:]]*}"
+                is_valid_ipv4 "$ip" || continue
+                fqdn="$(_owner_fqdn "$owner_lc" "$zname")"
+                _list_contains "${a_ips_by_host[$fqdn]:-}" "$ip" || a_ips_by_host["$fqdn"]="${a_ips_by_host[$fqdn]:-} ${ip}"
+                _list_contains "${hosts_by_ip[$ip]:-}" "$fqdn" || hosts_by_ip["$ip"]="${hosts_by_ip[$ip]:-} ${fqdn}"
+            fi
+        done <<< "$(_zone_records_from_file "$zfile")"
+    done
+
+    local checked_a=0 checked_ptr=0
+    local host="" rev_zone=""
+    for host in "${!a_ips_by_host[@]}"; do
+        for ip in ${a_ips_by_host[$host]}; do
+            checked_a=$((checked_a+1))
+            rev_zone="$(reverse_zone_for_ip "$ip")"
+            [ -n "${rev_registered[$rev_zone]:-}" ] || continue
+            if ! _list_contains "${ptrs_by_ip[$ip]:-}" "$host"; then
+                log_warn "A record without PTR: ${host} -> ${ip} (no PTR in ${rev_zone})"
+                missing_ptr=$((missing_ptr+1))
+            fi
+        done
+    done
+
+    for ip in "${!ptrs_by_ip[@]}"; do
+        for target in ${ptrs_by_ip[$ip]}; do
+            checked_ptr=$((checked_ptr+1))
+            if [ -z "${a_ips_by_host[$target]:-}" ]; then
+                log_warn "PTR without A record: ${ip} -> ${target}"
+                orphan_ptr=$((orphan_ptr+1))
+            elif ! _list_contains "${a_ips_by_host[$target]}" "$ip"; then
+                log_warn "PTR/A mismatch: ${ip} -> ${target}, but ${target} has A ${a_ips_by_host[$target]}"
+                orphan_ptr=$((orphan_ptr+1))
+            fi
+        done
+    done
+
+    for ip in "${!hosts_by_ip[@]}"; do
+        local n_hosts=0
+        # shellcheck disable=SC2086 # intentional word splitting of host list
+        set -- ${hosts_by_ip[$ip]}
+        n_hosts=$#
+        if [ "$n_hosts" -gt 1 ]; then
+            log_warn "Multiple hosts share ${ip}:${hosts_by_ip[$ip]} (ok for virtual hosting, check if unintended)"
+            dup_ip=$((dup_ip+1))
+        fi
+    done
+
+    local okey="" distinct_types=0
+    for okey in "${!cname_owner[@]}"; do
+        # shellcheck disable=SC2086 # intentional word splitting of type list
+        distinct_types="$(printf '%s\n' ${owner_types[$okey]} | sort -u | wc -l | tr -d ' ')"
+        if [ "$distinct_types" -gt 1 ]; then
+            log_warn "CNAME conflict at ${okey//|/ }: CNAME coexists with other record types"
+            cname_conf=$((cname_conf+1))
+        fi
+    done
+
+    echo ""
+    log_info "Checked ${checked_a} A record(s), ${checked_ptr} PTR record(s); skipped ${skipped} (apex/wildcard/non-/24)."
+    local issues=$((missing_files + missing_ptr + orphan_ptr + dup_rec + cname_conf))
+    if [ "$issues" -gt 0 ]; then
+        log_warn "Audit found ${issues} issue(s) (missing-file=${missing_files} missing-PTR=${missing_ptr} orphan/mismatched-PTR=${orphan_ptr} duplicate-record=${dup_rec} CNAME-conflict=${cname_conf}; duplicate-IP notes=${dup_ip})."
+        return 1
+    fi
+    log_success "Audit clean: no A/PTR mismatches, duplicates, or CNAME conflicts (duplicate-IP notes=${dup_ip})."
+    return 0
+}
+
+# ----------------------------- Validate-All Doctor ------------------------------
+# named-checkconf + named-checkzone for every registered zone + service/firewall.
+
+validate_bind9_zones() {
+    print_separator
+    echo -e "${BOLD}  Doctor — validate BIND9 config & all zones${RESET}"
+    print_separator
+
+    local fails=0
+    if command -v named-checkconf &>/dev/null; then
+        local cc_out=""
+        if cc_out="$(named-checkconf 2>&1)"; then
+            log_success "named-checkconf: OK"
+        else
+            log_error "named-checkconf: FAILED"
+            printf '%s\n' "$cc_out" | sed 's/^/    /'
+            fails=$((fails+1))
+        fi
+    else
+        log_warn "named-checkconf not found (BIND9 not installed?)."
+        fails=$((fails+1))
+    fi
+
+    if command -v systemctl &>/dev/null && systemctl is-active --quiet "${BIND_SERVICE}" 2>/dev/null; then
+        log_success "Service ${BIND_SERVICE}: active"
+    else
+        log_error "Service ${BIND_SERVICE}: NOT active"
+        fails=$((fails+1))
+    fi
+
+    if ! warn_firewall_port53; then
+        fails=$((fails+1))
+    fi
+
+    local zones_list="" zname="" zfile="" serial="" zout=""
+    zones_list="$(list_registered_zones)"
+    if [ -z "$zones_list" ]; then
+        log_info "No zones registered yet."
+    else
+        while IFS=$'\t' read -r zname zfile; do
+            [ -n "$zname" ] || continue
+            [ -n "$zfile" ] || zfile="${ZONES_DB_DIR}/db.${zname}"
+            if [ ! -f "$zfile" ]; then
+                log_error "Zone '${zname}': MISSING file ${zfile}"
+                fails=$((fails+1))
+                continue
+            fi
+            serial="$(_read_zone_serial "$zfile")"
+            if ! command -v named-checkzone &>/dev/null; then
+                log_warn "Zone '${zname}': named-checkzone not found, skipped (serial ${serial:-?})"
+                continue
+            fi
+            if zout="$(named-checkzone "$zname" "$zfile" 2>&1)"; then
+                log_success "Zone '${zname}': OK (serial ${serial:-?}, ${zfile})"
+            else
+                log_error "Zone '${zname}': FAILED (serial ${serial:-?}, ${zfile})"
+                printf '%s\n' "$zout" | sed 's/^/    /'
+                fails=$((fails+1))
+            fi
+        done <<< "$zones_list"
+    fi
+
+    echo ""
+    if [ "$fails" -gt 0 ]; then
+        log_error "Doctor found ${fails} problem(s)."
+        return 1
+    fi
+    log_success "Doctor: all checks passed."
+    return 0
+}
+
 # ----------------------------- Local LAN Zone Setup ---------------------------
 
 setup_local_zone_bind9() {
@@ -3688,6 +4060,10 @@ EOF
     fi
 
     log_success "Local zone '${zone_name}' is now active on BIND9 (${BIND_SERVICE})."
+    _verify_record "$host_name" "$zone_name" A "$server_ip" || true
+    if [ -n "$reverse_zone" ]; then
+        _verify_ptr_record "$reverse_zone" "${server_ip##*.}" "${host_name}.${zone_name}" || true
+    fi
     offer_open_firewall_port53 "restricted" "192.168.0.0/16" "10.0.0.0/8" "172.16.0.0/12"
     txn_commit
     return 0
@@ -3795,13 +4171,14 @@ manage_zones_bind9() {
             echo -e "${BOLD}  Zone '${sel_zone}' (${sel_file})${RESET}"
             print_separator
             echo "    1) List records"
-            echo "    2) Add A record"
-            echo "    3) Remove A record (with optional PTR cleanup)"
-            echo "    4) Sync PTR records (from A records in this file)"
             if is_reverse_zone_name "$sel_zone"; then
-                echo "    5) Remove PTR record"
-                _act_max="5"
+                echo "    2) Add PTR record"
+                echo "    3) Remove PTR record"
+                _act_max="3"
             else
+                echo "    2) Add A record"
+                echo "    3) Remove A record (with optional PTR cleanup)"
+                echo "    4) Sync PTR records (from A records in this file)"
                 echo "    5) Add AAAA record (IPv6)"
                 echo "    6) Add CNAME record"
                 echo "    7) Add MX record"
@@ -3844,13 +4221,16 @@ manage_zones_bind9() {
                     clear_screen
                     [ "${IN_INTERACTIVE_MENU:-0}" -eq 1 ] && print_banner
                     print_separator
-                    echo -e "${BOLD}  Add A Record — ${sel_zone}${RESET}"
-                    print_separator
                     if is_reverse_zone_name "$sel_zone"; then
-                        log_warn "Add A record is only available for forward zones."
+                        echo -e "${BOLD}  Add PTR Record — ${sel_zone}${RESET}"
+                        print_separator
+                        _zone_add_ptr_record "$sel_zone" "$sel_file"
+                        [ "${_READ_EOF:-0}" -eq 1 ] && return 0
                         pause_and_clear
                         continue
                     fi
+                    echo -e "${BOLD}  Add A Record — ${sel_zone}${RESET}"
+                    print_separator
                     txn_begin || { pause_and_clear; continue; }
                     local new_host="" new_ip="" new_host_esc="" new_ip_esc=""
                     if ! prompt_validated "  Record owner (e.g. mail-01, *, @, _dmarc; or 'c' to cancel): " new_host \
@@ -3902,19 +4282,31 @@ manage_zones_bind9() {
                         continue
                     fi
                     txn_commit
+                    _verify_record "$new_host" "$sel_zone" A "$new_ip" || true
+                    case "$new_host" in
+                        @|\*|\*.*) ;;
+                        *)
+                            local _vo4=""
+                            IFS='.' read -r _ _ _ _vo4 <<< "$new_ip"
+                            _verify_ptr_record "$(reverse_zone_for_ip "$new_ip")" "$_vo4" "${new_host}.${sel_zone}" || true
+                            ;;
+                    esac
                     pause_and_clear
                     ;;
                 3)
                     clear_screen
                     [ "${IN_INTERACTIVE_MENU:-0}" -eq 1 ] && print_banner
                     print_separator
-                    echo -e "${BOLD}  Remove A Record — ${sel_zone}${RESET}"
-                    print_separator
                     if is_reverse_zone_name "$sel_zone"; then
-                        log_warn "Use option 5 to remove PTR records from a reverse zone."
+                        echo -e "${BOLD}  Remove PTR Record — ${sel_zone}${RESET}"
+                        print_separator
+                        _zone_remove_ptr_record "$sel_zone" "$sel_file"
+                        [ "${_READ_EOF:-0}" -eq 1 ] && return 0
                         pause_and_clear
                         continue
                     fi
+                    echo -e "${BOLD}  Remove A Record — ${sel_zone}${RESET}"
+                    print_separator
                     txn_begin || { pause_and_clear; continue; }
                     local del_host=""
                     if ! prompt_validated "  Record owner to remove (e.g. web-01, *, @; or 'c' to cancel): " del_host \
@@ -4018,7 +4410,7 @@ manage_zones_bind9() {
                         if [ "$action" != "5" ]; then
                             echo -e "${BOLD}  Zone '${sel_zone}'${RESET}"
                             print_separator
-                            log_warn "Reverse zones only support PTR removal (option 5)."
+                            log_warn "Reverse zones only support PTR records (options 2-3)."
                             pause_and_clear
                             continue
                         fi
@@ -4181,6 +4573,9 @@ manage_zones_bind9() {
                         continue
                     fi
                     txn_commit
+                    case "$rtype" in
+                        AAAA|CNAME) _verify_record "$rhost" "$sel_zone" "$rtype" "$rdata" || true ;;
+                    esac
                     pause_and_clear
                     ;;
                 10)
@@ -4190,7 +4585,7 @@ manage_zones_bind9() {
                     echo -e "${BOLD}  Remove Record (any type) — ${sel_zone}${RESET}"
                     print_separator
                     if is_reverse_zone_name "$sel_zone"; then
-                        log_warn "Use option 5 to remove PTR records from a reverse zone."
+                        log_warn "Use option 3 to remove PTR records from a reverse zone."
                         pause_and_clear
                         continue
                     fi
@@ -4207,7 +4602,7 @@ manage_zones_bind9() {
                     case "$gtype" in
                         A|AAAA|CNAME|MX|TXT|SRV|NS) ;;
                         PTR)
-                            log_warn "PTR records are managed in reverse zones (*.in-addr.arpa). Select the reverse zone and use option 5."
+                            log_warn "PTR records are managed in reverse zones (*.in-addr.arpa). Select the reverse zone and use options 2-3."
                             txn_abort_quiet
                             pause_and_clear
                             continue
@@ -4596,6 +4991,8 @@ print_usage() {
     echo "  --config             Show current BIND9 configuration & backups"
     echo "  --test               Test local DNS resolution & DNSSEC"
     echo "  --rollback           Restore previous DNS configuration"
+    echo "  --audit              Audit forward/reverse zone consistency (A/PTR, duplicates)"
+    echo "  --doctor             Validate BIND9 config & all registered zones"
     echo "  --log[=PATH]         Also log to file (default: /var/log/dns-setup.log)"
     echo "  --version            Show version and exit"
     echo "  -h, --help           Display this help message"
@@ -4647,7 +5044,7 @@ main() {
     fi
 
     case "$arg" in
-        ""|--internet-resolve|--local-zone|--manage-zones|--reverse-zone|--status|--config|--test|--rollback)
+        ""|--internet-resolve|--local-zone|--manage-zones|--reverse-zone|--status|--config|--test|--rollback|--audit|--doctor)
             ;;
         -*)
             log_error "Unknown option: ${arg}"
@@ -4704,6 +5101,16 @@ main() {
             setup_reverse_zone_bind9
             exit $?
             ;;
+        --audit)
+            print_banner
+            audit_zones_bind9
+            exit $?
+            ;;
+        --doctor)
+            print_banner
+            validate_bind9_zones
+            exit $?
+            ;;
     esac
 
     # Interactive Menu Loop
@@ -4725,11 +5132,13 @@ main() {
         echo "    8) Show Current Configuration"
         echo "    9) Manage Existing Zones (Setup New Zone / records / PTR sync)"
         echo "   10) Create Reverse Zone (PTR)"
+        echo "   11) Audit Zones (A/PTR consistency)"
+        echo "   12) Doctor — Validate Config & All Zones"
         echo "    0) Exit / Cancel"
         print_separator
 
         local option=""
-        if ! _read_prompt "  Choose an option [0-10, or 'c' to exit]: " option; then
+        if ! _read_prompt "  Choose an option [0-12, or 'c' to exit]: " option; then
             echo ""
             log_info "Exiting DNS Setup Tool. Goodbye!"
             exit 0
@@ -4765,6 +5174,12 @@ main() {
                 ;;
             10)
                 _run_submenu_loop "Create Reverse Zone (PTR)" "Create another reverse zone" setup_reverse_zone_bind9
+                ;;
+            11)
+                _run_submenu_loop "Audit Zones" "Re-run audit" audit_zones_bind9
+                ;;
+            12)
+                _run_submenu_loop "Doctor — Validate Zones" "Re-run doctor" validate_bind9_zones
                 ;;
             0|c|C|cancel|CANCEL|q|Q|quit|QUIT|exit|EXIT)
                 echo ""
