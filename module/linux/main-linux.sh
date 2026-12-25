@@ -105,6 +105,7 @@ main() {
         echo "    7) BIND Internal DNS Setup"
         echo "    8) Configure Static IP"
         echo "    9) Configure SSH Server"
+        echo "   10) Mail Server Setup (Postfix + Dovecot)"
         
         echo ""
         echo "   0) Exit"
@@ -122,6 +123,7 @@ main() {
             7) clear; print_banner; run_script "networking/dns-setup.sh"              "Bind (Internal DNS) setup"   ;;
             8) clear; print_banner; run_script "networking/static-ip-setup.sh"       "Static IP setup"             ;;
             9) clear; print_banner; run_script "networking/ssh.sh"                  "SSH server setup"             ;;
+           10) clear; print_banner; run_script "networking/mail.sh"                  "Mail server setup"            ;;
             0) clear; echo "Exiting..."; exit 0 ;;
             *) clear; print_banner; echo -e "${RED}  Invalid choice. Please try again.${RESET}" ;;
         esac

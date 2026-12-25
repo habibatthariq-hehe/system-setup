@@ -1,4 +1,92 @@
 sudo apt install iptables iptables-persistent
 sudo iptables -t nat -A POSTROUTING -o <interface_wan> -j MASQUERADE
 sudo iptables -A FORWARD -i <interface_lan> -o <interface_wan> -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
-sudo iptables -A FORWARD -i <interface_lan> -o <interface_wan> -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+sudo iptables -A FORWARD -i <interface_wan> -o <interface_lan> -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+iptables -L -v -n --line-numbers
+
+#########################################################################################################################
+
+================================================================================
+LINUX NAT / ROUTER SETUP & TROUBLESHOOTING GUIDE (IPTABLES)
+================================================================================
+
+1. FIND YOUR INTERFACE NAMES
+--------------------------------------------------------------------------------
+Run this command to quickly identify your WAN (internet) and LAN (local) names:
+    ip -br a
+
+Replace <interface_wan> (e.g., eth0, ens3) and <interface_lan> (e.g., eth1, br0, wg0)
+in the commands below.
+
+
+2. ENABLE KERNEL IP FORWARDING (REQUIRED)
+--------------------------------------------------------------------------------
+iptables rules will NOT route packets unless the Linux kernel allows forwarding.
+
+# Enable immediately (temporary until reboot):
+sudo sysctl -w net.ipv4.ip_forward=1
+
+# Make permanent across reboots:
+echo "net.ipv4.ip_forward=1" | sudo tee /etc/sysctl.d/99-ipforward.conf
+sudo sysctl -p /etc/sysctl.d/99-ipforward.conf
+
+
+3. INSTALL IPTABLES & PERSISTENCE TOOLS (DEBIAN / UBUNTU)
+--------------------------------------------------------------------------------
+# Select "Yes" if prompted to save existing rules during installation:
+sudo apt update && sudo apt install -y iptables iptables-persistent
+
+
+4. CONFIGURE NAT & FORWARDING RULES
+--------------------------------------------------------------------------------
+# (Optional) Harden FORWARD chain to drop unsolicited traffic by default:
+sudo iptables -P FORWARD DROP
+
+# Step A: Enable NAT (Masquerading) on the WAN interface:
+sudo iptables -t nat -A POSTROUTING -o <interface_wan> -j MASQUERADE
+
+# Step B: Allow LAN devices to initiate NEW outbound connections to WAN:
+sudo iptables -A FORWARD -i <interface_lan> -o <interface_wan> -j ACCEPT
+
+# Step C: Allow return traffic from WAN back to LAN for active connections:
+sudo iptables -A FORWARD -i <interface_wan> -o <interface_lan> -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+
+
+5. VERIFY & SAVE RULES PERMANENTLY
+--------------------------------------------------------------------------------
+# View filter table (INPUT, FORWARD, OUTPUT):
+sudo iptables -L -v -n --line-numbers
+
+# View NAT table (MASQUERADE rules ONLY appear with -t nat):
+sudo iptables -t nat -L -v -n --line-numbers
+
+# Save rules so they survive a reboot (saved to /etc/iptables/rules.v4):
+sudo netfilter-persistent save
+
+
+6. PRO-TIPS & COMMON GOTCHAS
+--------------------------------------------------------------------------------
+* Why LAN -> WAN needs no conntrack state:
+  If you put "--ctstate ESTABLISHED,RELATED" on the LAN -> WAN rule, the router
+  blocks the initial "NEW" packet from LAN clients, meaning a connection can
+  never be established in the first place.
+
+* Flushing rules safely:
+  "sudo iptables -F" ONLY clears the filter table. To clear NAT rules, you must
+  explicitly run:
+      sudo iptables -t nat -F
+
+* Deleting a specific rule by line number:
+  Check the line number with "--line-numbers", then delete it:
+      sudo iptables -D FORWARD <line_number>
+      sudo iptables -t nat -D POSTROUTING <line_number>
+
+* Docker / KVM / Libvirt Warning:
+  Do NOT run "netfilter-persistent save" on hosts running Docker or libvirt. It
+  will freeze their dynamic rules into your static config file and break
+  container/VM networking on the next reboot.
+
+* Bonus: Port Forwarding (DNAT) Example (e.g., forward WAN port 8080 to LAN 80):
+  sudo iptables -t nat -A PREROUTING -i <interface_wan> -p tcp --dport 8080 -j DNAT --to-destination <lan_server_ip>:80
+  sudo iptables -A FORWARD -i <interface_wan> -o <interface_lan> -p tcp --syn --dport 80 -d <lan_server_ip> -m conntrack --ctstate NEW -j ACCEPT
+================================================================================
