@@ -12,6 +12,12 @@ A modular collection of interactive Bash scripts for Linux system and network ad
 
 ---
 
+## 📌 Current Status
+
+- The central menu (`module/linux/main-linux.sh`) dispatches to all 11 modules under `module/linux/networking/`; the former `installer/` collection was removed.
+- Newest modules — `kea-dhcp-setup.sh` (Kea DHCPv4/v6), `mail.sh` (Postfix + Dovecot), and `root-cert.sh` (OpenSSL CA) — are tracked and still being hardened.
+- Secrets, caches, editor/tool state, and test artifacts are excluded via `.gitignore` and are not tracked; local-only files (e.g. `tests/`, `AGENTS.md`, agent session notes) may exist alongside the repo but are not part of it.
+
 ## ⚡ Quick Start
 
 ```bash
@@ -21,11 +27,11 @@ cd system-setup
 # Launch the central interactive menu
 sudo bash module/linux/main-linux.sh
 
-# Or run a module directly (most reliable path right now)
+# Or run a module directly
 sudo bash module/linux/networking/nat.sh
 ```
 
-> **Note:** The menu (`main-linux.sh`) dispatches to every module under `module/linux/networking/` — or run any script there directly, e.g. `sudo bash module/linux/networking/nat.sh`.
+> **Note:** The menu (`main-linux.sh`, options 1–11) dispatches to every module under `module/linux/networking/` — or run any script there directly, e.g. `sudo bash module/linux/networking/nat.sh`.
 
 ---
 
@@ -44,7 +50,7 @@ The newest additions — `kea-dhcp-setup.sh`, `mail.sh`, and `root-cert.sh` — 
 | **`hostname-setup.sh`** | View and change the system hostname. |
 | **`wireguard.sh`** | WireGuard VPN server/client setup, peer management, and key generation. |
 | **`webmail.sh`** | All-in-one mail server: Postfix + Dovecot + Roundcube, with backups and dry-run. |
-| **`mail.sh`** | Postfix + Dovecot mail setup with transactional backups, atomic writes, `--dry-run`, and `--status`. (In progress alongside `webmail.sh`.) |
+| **`mail.sh`** | Postfix + Dovecot mail setup with transactional backups, atomic writes, `--dry-run`, `--status`, and `--no-tui`. (Complements the all-in-one `webmail.sh`.) |
 | **`root-cert.sh`** | OpenSSL CA & certificate automation: root/intermediate CA, server/client certs, CRL, PKCS#12, trust-store install, `--dry-run`, and `--rollback`. |
 
 > The former `installer/` collection (ZSH/Oh-My-Zsh, Nerd Fonts, browser installer) was removed to keep the repo focused. It may be re-added later as a separate module.
@@ -69,6 +75,7 @@ Several scripts support non-destructive flags where implemented. Check each scri
 # Preview changes without applying them
 sudo bash module/linux/networking/root-cert.sh --dry-run
 sudo bash module/linux/networking/static-ip-setup.sh --dry-run
+sudo bash module/linux/networking/mail.sh --dry-run
 
 # Undo changes recorded by a script
 sudo bash module/linux/networking/nat.sh --rollback
@@ -77,6 +84,7 @@ sudo bash module/linux/networking/root-cert.sh --rollback
 # Show currently applied state (where supported)
 sudo bash module/linux/networking/nat.sh --status
 sudo bash module/linux/networking/mail.sh --status
+sudo bash module/linux/networking/dns-setup.sh --status
 ```
 
 ---
@@ -109,20 +117,18 @@ system-setup/
 │           ├── webmail.sh
 │           ├── mail.sh
 │           └── root-cert.sh
-├── tests/                      # Early smoke tests (work in progress)
-│   └── firewall-dry-run.sh
-├── AGENTS.md                   # Agent / scripting guidelines
+├── .gitignore                  # Excludes secrets, cache/tool state & test artifacts
 └── README.md
 ```
 
-The `tests/` directory is just getting started: coverage is minimal, and `firewall-dry-run.sh` is an early smoke test that targets a `firewall.sh` module still in development.
+The tree above shows the tracked project files (plus the root `.gitattributes`/`.gitkeep`). Local working files — test scripts under `tests/`, agent guidance (`AGENTS.md`), caches, and credentials/keys (`.env`, `*.pem`, `*.key`, …) — are excluded by `.gitignore` and intentionally not committed.
 
 ---
 
 ## 📋 Prerequisites
 
 - **Operating System:** Linux — Debian/Ubuntu, RHEL/Rocky/Alma/CentOS/Fedora, or openSUSE/SUSE families.
-- **Privileges:** root or `sudo` for networking and server modules.
+- **Privileges:** root or `sudo` for the menu (`main-linux.sh` enforces root) and for networking/server modules.
 - **Dependencies:** `bash`, `curl`, `wget`, `git`; individual modules may also use `jq`, `openssl`, `nftables`, or `iptables`.
 
 ---
