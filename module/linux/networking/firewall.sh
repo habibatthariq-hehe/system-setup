@@ -3148,27 +3148,97 @@ nat_masq_action() {
     fi
 }
 
+PORTFWD_EXT=()
+PORTFWD_INT=()
+
+is_valid_portfwd_ext_spec() {
+    local _spec="$1" _entry=""
+    [[ -n "$_spec" ]] || return 1
+    local _entries=()
+    local IFS=','
+    read -r -a _entries <<< "$_spec"
+    ((${#_entries[@]} >= 1)) || return 1
+    for _entry in "${_entries[@]}"; do
+        if [[ "$_entry" == *:* ]]; then
+            is_valid_single_port "${_entry%%:*}" && is_valid_single_port "${_entry#*:}" || return 1
+        else
+            is_valid_single_port "$_entry" || return 1
+        fi
+    done
+    return 0
+}
+
+expand_portfwd_pairs() {
+    local _ext_spec="$1" _int_spec="$2"
+    PORTFWD_EXT=()
+    PORTFWD_INT=()
+    is_valid_portfwd_ext_spec "$_ext_spec" || return 1
+    local _exts=() _ints=() _entry="" _eport="" _iport="" _idx=0 _int_check=""
+    local IFS=','
+    read -r -a _exts <<< "$_ext_spec"
+    if [[ -n "$_int_spec" ]]; then
+        read -r -a _ints <<< "$_int_spec"
+        for _int_check in "${_ints[@]}"; do
+            is_valid_single_port "$_int_check" || return 1
+        done
+        if (( ${#_ints[@]} != 1 && ${#_ints[@]} != ${#_exts[@]} )); then
+            return 1
+        fi
+    fi
+    for _entry in "${_exts[@]}"; do
+        if [[ "$_entry" == *:* ]]; then
+            [[ -z "$_int_spec" ]] || return 1
+            _eport="${_entry%%:*}"
+            _iport="${_entry#*:}"
+        else
+            _eport="$_entry"
+            if (( ${#_ints[@]} == 0 )); then
+                _iport="$_eport"
+            elif (( ${#_ints[@]} == 1 )); then
+                _iport="${_ints[0]}"
+            else
+                _iport="${_ints[$_idx]}"
+            fi
+        fi
+        is_valid_single_port "$_eport" && is_valid_single_port "$_iport" || return 1
+        PORTFWD_EXT+=("$_eport")
+        PORTFWD_INT+=("$_iport")
+        _idx=$((_idx + 1))
+    done
+    return 0
+}
+
 nat_portfwd_action() {
-    local iif="$1" proto="$2" ext_port="$3" int_ip="$4" int_port="$5"
+    local iif="$1" proto="$2" ext_spec="$3" int_ip="$4" int_spec="$5"
     create_snapshot_required "nat_portfwd" || return 1
     local snap=""
-    snap="$(readlink -f "${BACKUP_DIR}/latest.rules" 2>/dev/null || true)"
-    local pre_args=(-p "$proto" --dport "$ext_port" -j DNAT --to-destination "${int_ip}:${int_port}")
-    [[ -n "$iif" ]] && pre_args=(-i "$iif" "${pre_args[@]}")
+    snap="$(snapshot_latest_path)"
+    if ! expand_portfwd_pairs "$ext_spec" "$int_spec"; then
+        log_error "Invalid port-forward specification."
+        return 1
+    fi
+    local _pair_txt="" _idx=0
+    for (( _idx = 0; _idx < ${#PORTFWD_EXT[@]}; _idx++ )); do
+        _pair_txt+="${_pair_txt:+, }${PORTFWD_EXT[$_idx]}/${proto}->${int_ip}:${PORTFWD_INT[$_idx]}"
+    done
 
-    if ! apply_rule_idempotent nat A "" PREROUTING "${pre_args[@]}"; then
-        log_error "Failed to apply PREROUTING DNAT rule."
-        return 1
-    fi
-    if ! apply_rule_idempotent filter A "" FORWARD -p "$proto" -d "$int_ip" --dport "$int_port" -j ACCEPT; then
-        log_error "Failed to apply FORWARD ACCEPT rule."
-        if [[ -n "$snap" && -f "$snap" && ! -L "$snap" && "$DRY_RUN" == false ]]; then
-            log_warn "Rolling back partial port-forwarding change..."
-            rollback_snapshot "$snap" "skip_confirm" || true
+    for (( _idx = 0; _idx < ${#PORTFWD_EXT[@]}; _idx++ )); do
+        local pre_args=(-p "$proto" --dport "${PORTFWD_EXT[$_idx]}" -j DNAT --to-destination "${int_ip}:${PORTFWD_INT[$_idx]}")
+        [[ -n "$iif" ]] && pre_args=(-i "$iif" "${pre_args[@]}")
+        if ! apply_rule_idempotent nat A "" PREROUTING "${pre_args[@]}"; then
+            log_error "Failed to apply PREROUTING DNAT rule for ${PORTFWD_EXT[$_idx]}/${proto}."
+            rollback_to_latest_snapshot || true
+            return 1
         fi
-        return 1
-    fi
-    log_success "Port forwarding ${ext_port}/${proto} -> ${int_ip}:${int_port} applied."
+    done
+    for (( _idx = 0; _idx < ${#PORTFWD_EXT[@]}; _idx++ )); do
+        if ! apply_rule_idempotent filter A "" FORWARD -p "$proto" -d "$int_ip" --dport "${PORTFWD_INT[$_idx]}" -j ACCEPT; then
+            log_error "Failed to apply FORWARD ACCEPT rule for ${PORTFWD_INT[$_idx]}/${proto}."
+            rollback_to_latest_snapshot || true
+            return 1
+        fi
+    done
+    log_success "Port forwarding ${_pair_txt} applied."
     run_with_rollback_timer "$snap"
 }
 
@@ -3198,7 +3268,7 @@ menu_nat() {
         echo "    1) SNAT (-t nat POSTROUTING --to-source)"
         echo "    2) DNAT (-t nat PREROUTING --to-destination)"
         echo "    3) Masquerade (gateway / router)"
-        echo "    4) Port Forwarding (external port -> internal IP:port)"
+        echo "    4) Port Forwarding (external port(s) -> internal IP:port(s))"
         echo "    5) REDIRECT (local port redirection)"
         echo "    6) Show NAT table"
         echo "    0) Back to Main Menu"
@@ -3293,25 +3363,32 @@ menu_nat() {
                 if [[ ! "$proto" =~ ^(tcp|udp)$ ]]; then
                     log_warn "Protocol must be tcp or udp."; pause_and_clear; continue
                 fi
-                safe_read -p "  External port (1-65535; c=cancel): " ext_port || continue
+                safe_read -p "  External port(s) [8080 | 80,443 | 80:8080,443:8443; c=cancel]: " ext_port || continue
                 is_cancel "$ext_port" && continue
-                if ! is_valid_single_port "$ext_port"; then
-                    log_warn "Invalid external port."; pause_and_clear; continue
+                if ! is_valid_portfwd_ext_spec "$ext_port"; then
+                    log_warn "Invalid external port spec (1-65535, comma list, or port:port pairs)."; pause_and_clear; continue
                 fi
                 safe_read -p "  Internal target IP (c=cancel): " int_ip || continue
                 is_cancel "$int_ip" && continue
                 if ! is_valid_ip_or_cidr "$int_ip" || [[ "$int_ip" == */* ]]; then
                     log_warn "Invalid internal target IP."; pause_and_clear; continue
                 fi
-                safe_read -p "  Internal target port (1-65535; c=cancel): " int_port || continue
-                is_cancel "$int_port" && continue
-                if ! is_valid_single_port "$int_port"; then
-                    log_warn "Invalid internal port."; pause_and_clear; continue
+                int_port=""
+                if [[ "$ext_port" != *:* ]]; then
+                    safe_read -p "  Internal port(s) [single or matching list; Enter=same as external; c=cancel]: " int_port || continue
+                    is_cancel "$int_port" && continue
                 fi
+                if ! expand_portfwd_pairs "$ext_port" "$int_port"; then
+                    log_warn "Invalid port-forward mapping (internal list must have 1 or the same count as external ports)."; pause_and_clear; continue
+                fi
+                local _pair_txt="" _pair_idx=0
+                for (( _pair_idx = 0; _pair_idx < ${#PORTFWD_EXT[@]}; _pair_idx++ )); do
+                    _pair_txt+="${_pair_txt:+, }${PORTFWD_EXT[$_pair_idx]}/${proto}->${int_ip}:${PORTFWD_INT[$_pair_idx]}"
+                done
                 echo ""
                 printf '  %sPort Forwarding Summary:%s\n' "${BOLD}" "${RESET}"
                 printf '    In Interface  : %s\n' "${iif:-any}"
-                printf '    Forward Rule  : %s/%s -> %s:%s (DNAT + FORWARD ACCEPT)\n' "$ext_port" "$proto" "$int_ip" "$int_port"
+                printf '    Forward Rule  : %s (DNAT + FORWARD ACCEPT)\n' "$_pair_txt"
                 confirm "Apply port forwarding rules?" && enable_ip_forward && with_mutation_lock nat_portfwd_action "$iif" "$proto" "$ext_port" "$int_ip" "$int_port"
                 pause_and_clear
                 ;;
