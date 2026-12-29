@@ -183,7 +183,9 @@ txn_rollback() {
     for orig in "${_TXN_BACKUP_FOR[@]:-}"; do
         [ -n "$orig" ] || continue
         snap="$(_snap_path_for "$orig")"
-        if [ -f "${snap}.absent" ]; then rm -f "$orig" 2>/dev/null || log_warn "Rollback: could not remove $orig"
+        if [ -f "${snap}.absent" ]; then
+            if [ -d "$orig" ]; then rm -rf "$orig" 2>/dev/null || log_warn "Rollback: could not remove $orig"
+            else rm -f "$orig" 2>/dev/null || log_warn "Rollback: could not remove $orig"; fi
         elif [ -f "$snap" ]; then cp "$snap" "$orig" 2>/dev/null || log_warn "Rollback: could not restore $orig"
         fi
     done
@@ -706,7 +708,34 @@ EOF
     systemctl enable "$DOVECOT_SERVICE" >/dev/null 2>&1 || true
     systemctl restart "$DOVECOT_SERVICE" || { log_error "Dovecot failed to start"; return 1; }
     systemctl is-active --quiet "$DOVECOT_SERVICE" || { log_error "Dovecot not active"; return 1; }
+    setup_skel_maildir || log_warn "Skeleton Maildir setup failed (continuing)"
     log_success "Dovecot configured."
+}
+
+# Create the skeleton Maildir template so useradd gives every new system user
+# a ready-made Maildir (copied from /etc/skel) without needing a first login.
+# Additive and idempotent; failure is non-fatal to the Dovecot configuration.
+setup_skel_maildir() {
+    local skel="/etc/skel/Maildir"
+    if [ -e "$skel" ] && [ ! -d "$skel" ]; then
+        log_error "${skel} exists and is not a directory; skipping skeleton Maildir"
+        return 1
+    fi
+    if ! command -v maildirmake.dovecot >/dev/null 2>&1; then
+        log_warn "maildirmake.dovecot not found; skipping skeleton Maildir in /etc/skel"
+        return 0
+    fi
+    if [ ! -d "$skel" ]; then
+        # Newly created by us: snapshot the absence so rollback removes it again.
+        _txn_snapshot_for "$skel"
+    fi
+    mkdir -p /etc/skel || { log_error "Cannot create /etc/skel"; return 1; }
+    if ! maildirmake.dovecot "$skel"; then
+        log_error "maildirmake.dovecot failed for ${skel}"
+        return 1
+    fi
+    log_success "Skeleton Maildir ready at ${skel} (new users get it via useradd)"
+    return 0
 }
 
 # ----------------------------- Dovecot encryption toggles ---------------------
