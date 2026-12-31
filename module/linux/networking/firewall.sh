@@ -68,11 +68,8 @@ fi
 # ------------------------------------------------------------------------------
 SCRIPT_NAME="$(basename "$0")"
 readonly SCRIPT_NAME
-SCRIPT_PATH="$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")"
-readonly SCRIPT_PATH
 readonly SCRIPT_VERSION="2.0.0"
 readonly BACKUP_DIR="${FW_BACKUP_DIR:-/etc/firewall-backup}"
-readonly DEADMAN_STATE_FILE="${BACKUP_DIR}/deadman.state"
 readonly AUDIT_LOG_PATH="${FW_AUDIT_LOG:-/var/log/firewall-script.log}"
 readonly MUTATION_LOCK_PATH="${FW_LOCK_PATH:-/run/lock/firewall-script.lock}"
 readonly LOCK_DIR_FALLBACK="${BACKUP_DIR}/.mutation.lock.d"
@@ -116,8 +113,6 @@ MUTATION_LOCK_DEPTH=0
 LOG_SYMLINK_WARNED=false
 FLOCK_WARNED=false
 AUDIT_PERMS_SET=false
-DEADMAN_ENABLED=true
-DEADMAN_UNIT=""
 SNAPSHOT_FILES=()
 
 # Shared buffer for guided rule builder arguments (avoids local -n for Bash 4.0-4.2)
@@ -378,15 +373,6 @@ print_status_bar() {
 
     printf '%s\n' "  ${DIM}OS:${RESET} ${os_short} (${DISTRO_FAMILY}) ${DIM}| Init:${RESET} ${INIT_SYSTEM} ${DIM}| Mode:${RESET} ${mode_col}${mode_label}${RESET}"
     printf '%s\n' "  ${DIM}Backend:${RESET} ${backend_str} ${DIM}| Persist:${RESET} ${persist_label} ${DIM}| Snap:${RESET} ${snap_label}"
-    local dms_label="${DIM}off${RESET}"
-    if [[ "$DEADMAN_ENABLED" == true ]]; then
-        if deadman_available; then
-            dms_label="${GREEN}ON${RESET}"
-        else
-            dms_label="${YELLOW}ON (unavailable)${RESET}"
-        fi
-    fi
-    printf '%s\n' "  ${DIM}Dead-man:${RESET} ${dms_label} ${DIM}(menu D)${RESET}"
     print_separator
 }
 
@@ -420,7 +406,6 @@ tx_end() {
 }
 
 tx_abort_rollback() {
-    dms_disarm || true
     if (( TX_ACTIVE == 1 )) && [[ -n "$TX_SNAPSHOT" && -f "$TX_SNAPSHOT" && ! -L "$TX_SNAPSHOT" ]]; then
         echo ""
         log_warn "Active firewall transaction interrupted; rolling back to $(basename "$TX_SNAPSHOT")..."
@@ -1751,6 +1736,36 @@ menu_snapshots() {
     done
 }
 
+# Helper: convert an IPv4 address to a 32-bit integer (prints it). Returns 1 on
+# invalid input. Used by ip_in_cidr below.
+ip_to_int() {
+    local ip="$1" o1 o2 o3 o4
+    [[ "$ip" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+    o1="${BASH_REMATCH[1]}"; o2="${BASH_REMATCH[2]}"; o3="${BASH_REMATCH[3]}"; o4="${BASH_REMATCH[4]}"
+    for o in "$o1" "$o2" "$o3" "$o4"; do
+        (( 10#$o <= 255 )) || return 1
+    done
+    printf '%s' "$(( (10#$o1 << 24) | (10#$o2 << 16) | (10#$o3 << 8) | 10#$o4 ))"
+}
+
+# Helper: return 0 if $1 (IPv4) is contained in $2 (IPv4/CIDR).
+ip_in_cidr() {
+    local ip="$1" cidr="$2" net prefix
+    net="${cidr%%/*}"
+    prefix="${cidr#*/}"
+    [[ "$prefix" =~ ^[0-9]{1,2}$ ]] || return 1
+    (( 10#$prefix >= 0 && 10#$prefix <= 32 )) || return 1
+    local ip_int net_int mask
+    ip_int="$(ip_to_int "$ip")" || return 1
+    net_int="$(ip_to_int "$net")" || return 1
+    if (( 10#$prefix == 0 )); then
+        mask=0
+    else
+        mask=$(( (0xFFFFFFFF << (32 - 10#$prefix)) & 0xFFFFFFFF ))
+    fi
+    (( (ip_int & mask) == (net_int & mask) ))
+}
+
 # Verify whether inbound SSH traffic is permitted before switching INPUT -> DROP.
 # First-match heuristic; fails closed (return 1) on restrictions it cannot verify.
 check_ssh_allowed() {
@@ -1769,154 +1784,161 @@ check_ssh_allowed() {
         [[ -r "$cfg" ]] || continue
         while read -r _ cfg_port _; do
             [[ "$cfg_port" =~ ^[0-9]+$ ]] && ssh_ports+=("$cfg_port")
-        done < <(awk '/^[[:space:]]*Match([[:space:]]|$)/ {exit} /^[[:space:]]*Port[[:space:]]+[0-9]+/ {print $2}' "$cfg" 2>/dev/null || true)
+        done < <(awk '{l=tolower($0)} l ~ /^[[:space:]]*match([[:space:]]|$)/ {exit} l ~ /^[[:space:]]*port[[:space:]]+[0-9]+/ {print $2}' "$cfg" 2>/dev/null || true)
     done
 
     local client_ip="${SSH_CONNECTION:-}"
     client_ip="${client_ip%% *}"
-    local rules p line src_val="" jump_target=""
+    local rules p line src_val="" jump_target="" rule_proto proto_negated dport_negated dport_spec dport_matches src_negated=false
     rules="$(iptables -S INPUT 2>/dev/null || true)"
     while IFS= read -r line; do
-        if [[ "$line" =~ ^-A\ INPUT\ -j\ (DROP|REJECT)( |$) && "$line" != *" -p "* && "$line" != *" --dport "* && "$line" != *" -s "* && "$line" != *" -d "* && "$line" != *" -i "* && "$line" != *" -m "* ]]; then
-            log_warn "Blanket terminating rule precedes any SSH ACCEPT: $(sanitize_terminal_text "$line")"
-            return 1
-        fi
+        [[ "$line" =~ ^-A[[:space:]]+INPUT[[:space:]] ]] || continue
+
+        # Strip quoted --comment payloads so their text (e.g. "-j ACCEPT")
+        # cannot spoof the -j / --dport / -s regexes below. iptables-save always
+        # quotes comments with double quotes.
+        line="$(printf '%s' "$line" | sed -E 's/--comment[[:space:]]+"([^"\\]|\\.)*" /--comment "" /g; s/--comment[[:space:]]+"([^"\\]|\\.)*"$/--comment ""/')"
+
         jump_target=""
-        if [[ "$line" =~ ^-A\ INPUT\ -j\ ([A-Za-z0-9_.-]+) ]]; then
-            jump_target="${BASH_REMATCH[1]}"
+        if [[ "$line" =~ (^|[[:space:]])-j[[:space:]]+([A-Za-z0-9_.-]+) ]]; then
+            jump_target="${BASH_REMATCH[2]}"
         fi
-        if [[ -n "$jump_target" && ! "$jump_target" =~ ^(ACCEPT|DROP|REJECT|LOG|RETURN|MASQUERADE|DNAT|SNAT|REDIRECT)$ ]]; then
-            log_warn "INPUT jumps to custom chain '${jump_target}'; SSH reachability inside it cannot be verified."
-            continue
+        [[ -n "$jump_target" ]] || continue
+
+        rule_proto=""
+        proto_negated=false
+        if [[ "$line" =~ (^|[[:space:]])(![[:space:]]+)?-p[[:space:]]+([A-Za-z0-9]+) ]]; then
+            [[ -n "${BASH_REMATCH[2]}" ]] && proto_negated=true
+            rule_proto="${BASH_REMATCH[3]}"
         fi
-        [[ "$line" == *"-j ACCEPT"* ]] || continue
-        [[ "$line" == *"-p udp"* && "$line" != *"-p tcp"* ]] && continue
+
         for p in "${ssh_ports[@]}"; do
-            if grep -Eq "(--dport ${p}(\b|$)|--dports [0-9,:]*\b${p}\b)" <<< "$line"; then
-                if [[ "$line" == *" -i "* ]]; then
-                    log_warn "SSH ACCEPT is interface-restricted and cannot be verified for this session: $(sanitize_terminal_text "$line")"
-                    continue 2
-                fi
-                src_val=""
-                if [[ "$line" =~ (^|[[:space:]])-s\ ([^[:space:]]+) ]]; then
-                    src_val="${BASH_REMATCH[2]}"
-                fi
-                if [[ -n "$src_val" ]]; then
-                    if [[ -n "$client_ip" && "${src_val%%/*}" == "$client_ip" && ( "$src_val" != */* || "$src_val" == */32 ) ]]; then
-                        return 0
+            # Default to a port-agnostic match so port-less rules (e.g. a
+            # blanket ACCEPT/DROP) are evaluated instead of silently skipped.
+            dport_matches=true
+            dport_negated=false
+            dport_spec=""
+            if [[ "$p" =~ ^[0-9]+$ ]]; then
+                if [[ "$line" =~ (^|[[:space:]])(![[:space:]]+)?--dports[[:space:]]+([^[:space:]]+) ]]; then
+                    [[ -n "${BASH_REMATCH[2]}" ]] && dport_negated=true
+                    dport_spec="${BASH_REMATCH[3]}"
+                    if [[ "$dport_negated" == true ]]; then
+                        cli_allow_port_in_spec "$p" "$dport_spec" && dport_matches=false || dport_matches=true
+                    else
+                        cli_allow_port_in_spec "$p" "$dport_spec" && dport_matches=true || dport_matches=false
                     fi
-                    log_warn "SSH ACCEPT is source-restricted ('${src_val}') and does not plainly match this session; cannot verify: $(sanitize_terminal_text "$line")"
-                    continue 2
+                elif [[ "$line" =~ (^|[[:space:]])(![[:space:]]+)?--dport[[:space:]]+([^[:space:]]+) ]]; then
+                    [[ -n "${BASH_REMATCH[2]}" ]] && dport_negated=true
+                    dport_spec="${BASH_REMATCH[3]}"
+                    if [[ "$dport_negated" == true ]]; then
+                        cli_allow_port_in_spec "$p" "$dport_spec" && dport_matches=false || dport_matches=true
+                    else
+                        cli_allow_port_in_spec "$p" "$dport_spec" && dport_matches=true || dport_matches=false
+                    fi
                 fi
-                return 0
+            else
+                # Named port (e.g. "ssh"): fall back to literal token match.
+                if [[ "$line" =~ (^|[[:space:]])(![[:space:]]+)?--dports?[[:space:]]+([^[:space:]]+) ]]; then
+                    [[ -n "${BASH_REMATCH[2]}" ]] && dport_negated=true
+                    dport_spec="${BASH_REMATCH[3]}"
+                    if grep -Eq "(^|,|:)${p}(,|:|$)" <<< "$dport_spec"; then
+                        [[ "$dport_negated" == true ]] && dport_matches=false || dport_matches=true
+                    else
+                        [[ "$dport_negated" == true ]] && dport_matches=true || dport_matches=false
+                    fi
+                fi
             fi
+            [[ "$dport_matches" == true ]] || continue
+
+            # A port match on UDP-only rules is not relevant for SSH (TCP).
+            if [[ -n "$rule_proto" ]]; then
+                if [[ "$proto_negated" == true ]]; then
+                    [[ "$rule_proto" == "tcp" || "$rule_proto" == "all" ]] && continue
+                else
+                    [[ "$rule_proto" != "tcp" && "$rule_proto" != "all" ]] && continue
+                fi
+            fi
+
+            case "$jump_target" in
+                ACCEPT)
+                    if [[ "$line" == *" -i "* || "$line" == *" -d "* || "$line" == *" -o "* ]]; then
+                        log_warn "SSH ACCEPT is restricted by interface/destination/output and cannot be verified for this session: $(sanitize_terminal_text "$line")"
+                        continue
+                    fi
+                    # A port-less (blanket) ACCEPT that uses a match module (e.g.
+                    # conntrack ESTABLISHED) is restricted, not a blanket allow.
+                    if [[ -z "$dport_spec" && "$line" == *" -m "* ]]; then
+                        log_warn "SSH ACCEPT uses a match module and is not a blanket allow: $(sanitize_terminal_text "$line")"
+                        continue
+                    fi
+                    src_val=""
+                    src_negated=false
+                    if [[ "$line" =~ (^|[[:space:]])(![[:space:]]+)?-s\ ([^[:space:]]+) ]]; then
+                        [[ -n "${BASH_REMATCH[2]}" ]] && src_negated=true
+                        src_val="${BASH_REMATCH[3]}"
+                    fi
+                    if [[ -n "$src_val" ]]; then
+                        if [[ "$src_negated" == true ]]; then
+                            log_warn "SSH ACCEPT uses a negated source ('${src_val}') and cannot be verified: $(sanitize_terminal_text "$line")"
+                            continue
+                        fi
+                        if [[ -n "$client_ip" ]]; then
+                            if [[ "$src_val" != */* ]]; then
+                                [[ "$src_val" == "$client_ip" ]] && return 0
+                            else
+                                ip_in_cidr "$client_ip" "$src_val" && return 0
+                            fi
+                        fi
+                        log_warn "SSH ACCEPT is source-restricted ('${src_val}') and does not plainly match this session; cannot verify: $(sanitize_terminal_text "$line")"
+                        continue
+                    fi
+                    return 0
+                    ;;
+                DROP|REJECT)
+                    # A terminating rule only fails the guard when it could actually
+                    # affect SSH. Selector-based drops that clearly cannot match a
+                    # valid SSH packet (INVALID/UNTRACKED conntrack state only, or a
+                    # non-TCP protocol) are skipped instead of failing closed, so
+                    # common hardened rulesets (e.g. an early INVALID-drop) no
+                    # longer produce a false "no SSH ACCEPT" warning.
+                    local ssh_irrelevant=false _states="" _st _saved_ifs
+                    local _st_arr=()
+                    if [[ "$line" =~ --ctstates?[[:space:]]+([^[:space:]]+) ]]; then
+                        _states="${BASH_REMATCH[1]}"
+                    elif [[ "$line" =~ --state[[:space:]]+([^[:space:]]+) ]]; then
+                        _states="${BASH_REMATCH[1]}"
+                    fi
+                    if [[ -n "$_states" ]]; then
+                        local _all_irr=true
+                        _saved_ifs="$IFS"
+                        IFS=','
+                        read -ra _st_arr <<< "$_states"
+                        IFS="$_saved_ifs"
+                        for _st in "${_st_arr[@]}"; do
+                            case "${_st^^}" in
+                                INVALID|UNTRACKED) ;;
+                                *) _all_irr=false; break ;;
+                            esac
+                        done
+                        [[ "$_all_irr" == true ]] && ssh_irrelevant=true
+                    fi
+                    if [[ "$ssh_irrelevant" != true ]]; then
+                        log_warn "SSH port ${p} is blocked by an earlier ${jump_target} rule: $(sanitize_terminal_text "$line")"
+                        return 1
+                    fi
+                    continue
+                    ;;
+                RETURN|LOG|NFLOG|ULOG|AUDIT|CONNMARK|MARK|SECMARK|CT|NOTRACK|TRACE|DSCP|TOS|TTL|TCPOPTSTRIP|SYNPROXY|TEE|CLASSIFY|CONNSECMARK|TCPMSS)
+                    continue
+                    ;;
+                *)
+                    log_warn "INPUT jumps to custom chain '${jump_target}' before a verifiable SSH ACCEPT; SSH reachability cannot be guaranteed."
+                    return 1
+                    ;;
+            esac
         done
     done <<< "$rules"
     return 1
-}
-
-deadman_available() {
-    command -v systemd-run >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]
-}
-
-load_deadman_state() {
-    DEADMAN_ENABLED=true
-    if [[ -f "$DEADMAN_STATE_FILE" && ! -L "$DEADMAN_STATE_FILE" ]]; then
-        local state_val=""
-        state_val="$(cat "$DEADMAN_STATE_FILE" 2>/dev/null || true)"
-        case "$state_val" in
-            enabled=false) DEADMAN_ENABLED=false ;;
-            enabled=true) DEADMAN_ENABLED=true ;;
-        esac
-    fi
-}
-
-save_deadman_state() {
-    if [[ "$DRY_RUN" == true ]]; then
-        log_dryrun "Write dead-man's switch state enabled=${DEADMAN_ENABLED} to ${DEADMAN_STATE_FILE} (not executed)"
-        return 0
-    fi
-    local tmp_file=""
-    tmp_file="$(umask 077 && mktemp "${BACKUP_DIR}/.deadman.XXXXXX")" || { log_error "Failed to write dead-man's switch state."; return 1; }
-    printf 'enabled=%s\n' "$DEADMAN_ENABLED" > "$tmp_file" || { rm -f -- "$tmp_file"; return 1; }
-    chmod 600 -- "$tmp_file" 2>/dev/null || true
-    mv -f -- "$tmp_file" "$DEADMAN_STATE_FILE" || { rm -f -- "$tmp_file"; log_error "Failed to save dead-man's switch state."; return 1; }
-    chown root:root -- "$DEADMAN_STATE_FILE" 2>/dev/null || true
-    audit_log "EXEC" "dead-man switch ${DEADMAN_ENABLED}" || true
-    return 0
-}
-
-show_deadman_status() {
-    local state_word="DISABLED" avail_word="unavailable (no systemd-run/systemd)"
-    [[ "$DEADMAN_ENABLED" == true ]] && state_word="ENABLED"
-    deadman_available && avail_word="available (systemd-run + systemd)"
-    printf '    %-18s : %s\n' "Setting" "$state_word"
-    printf '    %-18s : %s\n' "External job" "$avail_word"
-    if [[ -n "$DEADMAN_UNIT" ]]; then
-        printf '    %-18s : %s\n' "Armed unit" "$DEADMAN_UNIT"
-    fi
-    echo ""
-    echo "  When ENABLED, the 60s confirm-timer also arms an independent systemd job."
-    echo "  Typing OK cancels it; timeout, kill, or session loss lets it roll back."
-    echo "  When DISABLED, only the in-process timer protects mutations."
-}
-
-dms_arm() {
-    local snap="$1" seconds="$2"
-    DEADMAN_UNIT=""
-    deadman_available || return 1
-    local unit=""
-    unit="fw-rollback-$(date +%s 2>/dev/null || echo 0)-$$-${RANDOM}"
-    local marker_dir="${BACKUP_DIR}/deadman" marker=""
-    mkdir -p -- "$marker_dir" 2>/dev/null || return 1
-    chmod 700 -- "$marker_dir" 2>/dev/null || true
-    marker="${marker_dir}/${unit}.armed"
-    (umask 077; printf '%s\n%s\n' "$snap" "$seconds" > "$marker") 2>/dev/null || return 1
-    chmod 600 -- "$marker" 2>/dev/null || true
-    if ! systemd-run --collect --unit "$unit" --on-active="${seconds}s" "${BASH:-/bin/bash}" "$SCRIPT_PATH" --rollback-scheduled "$snap" "$unit" >/dev/null 2>&1; then
-        rm -f -- "$marker"
-        return 1
-    fi
-    DEADMAN_UNIT="$unit"
-    audit_log "EXEC" "dead-man switch armed unit=${unit} snapshot=$(basename "$snap") delay=${seconds}s" || true
-    return 0
-}
-
-dms_disarm() {
-    [[ -n "$DEADMAN_UNIT" ]] || return 0
-    local unit="$DEADMAN_UNIT" marker="${BACKUP_DIR}/deadman/${DEADMAN_UNIT}.armed"
-    DEADMAN_UNIT=""
-    rm -f -- "$marker" 2>/dev/null || true
-    systemctl stop "${unit}.timer" >/dev/null 2>&1 || true
-    if systemctl is-active --quiet "${unit}.timer" 2>/dev/null || systemctl is-active --quiet "$unit" 2>/dev/null; then
-        log_warn "Dead-man's timer unit still active after stop attempt: ${unit} (cancellation marker removed; a late firing will no-op)."
-        return 1
-    fi
-    log_info "Dead-man's switch cancelled (${unit})."
-    return 0
-}
-
-scheduled_rollback_action() {
-    local snap="$1" unit="${2:-}"
-    if [[ -z "$unit" || ! "$unit" =~ ^[A-Za-z0-9_.@-]+$ ]]; then
-        log_error "Scheduled rollback refused: invalid unit name."
-        return 1
-    fi
-    local marker="${BACKUP_DIR}/deadman/${unit}.armed"
-    if [[ ! -f "$marker" ]]; then
-        log_info "Dead-man's switch '${unit}' was already cancelled or handled; scheduled rollback skipped."
-        return 0
-    fi
-    rm -f -- "$marker"
-    local backup_real="" snap_real=""
-    backup_real="$(readlink -f "$BACKUP_DIR" 2>/dev/null || true)"
-    snap_real="$(readlink -f "$snap" 2>/dev/null || true)"
-    if [[ -z "$backup_real" || -z "$snap_real" || "$snap_real" != "${backup_real}/"* || -L "$snap" || ! -f "$snap_real" ]]; then
-        log_error "Scheduled rollback refused: snapshot is not a regular file inside ${BACKUP_DIR}."
-        return 1
-    fi
-    log_warn "Dead-man's switch fired (${unit}): rolling back to $(basename "$snap_real")..."
-    rollback_snapshot "$snap_real" "skip_confirm"
 }
 
 # 60-second safety confirmation timer: after a verified interactive mutation,
@@ -1930,7 +1952,25 @@ run_with_rollback_timer() {
     if [[ "$DRY_RUN" == true ]]; then
         return 0
     fi
-    if ! confirm "Enable ${timeout_sec}s auto-rollback timer to prevent SSH lockout?"; then
+    # The arming decision is made with a TIMED read so that a dead SSH session
+    # (no input possible) cannot block here forever: on timeout we default to
+    # arming the timer (safe) instead of silently keeping an unprotected change.
+    # An explicit "n"/Enter/EOF declines (preserves non-interactive/--force-free
+    # automation and the admin's choice to keep a change without a safety window).
+    local enable_ans="" enable_rc=0
+    if [[ "$FORCE_MODE" == true ]]; then
+        enable_ans="y"
+        enable_rc=0
+    else
+        safe_read -t "$timeout_sec" -p "  Enable ${timeout_sec}s auto-rollback timer to prevent SSH lockout? [y/N]: " enable_ans || enable_rc=$?
+    fi
+    if (( enable_rc == 2 )); then
+        echo ""
+        log_warn "No response within ${timeout_sec}s; arming auto-rollback timer for safety."
+    fi
+    if (( enable_rc == 2 )) || [[ "${enable_ans,,}" =~ ^y(es)?$ ]]; then
+        : # arm the timer below
+    else
         log_warn "Auto-rollback timer declined: change is kept without a safety window."
         return 0
     fi
@@ -1945,13 +1985,6 @@ run_with_rollback_timer() {
     fi
 
     tx_begin "$latest_snap"
-    if [[ "$DEADMAN_ENABLED" == true ]]; then
-        if dms_arm "$latest_snap" "$timeout_sec"; then
-            log_warn "External dead-man's switch ARMED (${DEADMAN_UNIT}): rollback will run in ${timeout_sec}s even if this script dies."
-        else
-            log_warn "Dead-man's switch could not be armed; relying on the in-process timer only."
-        fi
-    fi
     echo ""
     log_warn "Changes applied! Type 'OK' and press Enter within ${timeout_sec} seconds to keep them."
     log_warn "Without confirmation, rules automatically roll back to $(basename "$latest_snap")."
@@ -1959,9 +1992,6 @@ run_with_rollback_timer() {
     local reply="" rc=0
     safe_read -t "$timeout_sec" -p "  Confirm [OK]: " reply || rc=$?
     if ((rc == 0)) && [[ "${reply^^}" == "OK" ]]; then
-        if [[ -n "$DEADMAN_UNIT" ]] && ! dms_disarm; then
-            log_warn "Dead-man's switch cancellation could not be fully verified; its marker was removed, so a late firing will no-op."
-        fi
         tx_end
         log_success "Changes confirmed and retained."
     else
@@ -3731,19 +3761,6 @@ verify_firewall() {
     passed=$((passed + 1))
     log_success "Active backend detected: ${ACTIVE_BACKEND} (iptables variant: ${IPTABLES_VARIANT})"
 
-    if [[ "$DEADMAN_ENABLED" == true ]]; then
-        if deadman_available; then
-            passed=$((passed + 1))
-            log_success "Dead-man's switch ENABLED and systemd-run available."
-        else
-            warned=$((warned + 1))
-            log_warn "Dead-man's switch is ENABLED but systemd-run/systemd is unavailable; in-process timer only."
-        fi
-    else
-        warned=$((warned + 1))
-        log_warn "Dead-man's switch is DISABLED (menu D); only the in-process timer protects mutations."
-    fi
-
     local tmp_rules=""
     tmp_rules="$(mktemp 2>/dev/null || true)"
     if [[ "$DRY_RUN" == true ]]; then
@@ -3940,7 +3957,6 @@ show_help() {
     echo "    --status              Display OS, init system, persistence, and backend status"
     echo "    --allow <port/proto>  Quickly allow an inbound IPv4 port (e.g. --allow 22/tcp); via active ufw/firewalld if present, else iptables"
     echo "    --rollback [file]     Roll back to latest snapshot (or a specific file)"
-    echo "    --rollback-scheduled <snapshot> <unit>  Internal: dead-man's switch job (menu D)"
     echo "    --save                Persist current rules using distro-native mechanism"
     echo "    --verify              Read-only health check (syntax, SSH lockout, persistence, snapshot)"
     echo "    --dry-run             Simulate commands without making changes or writing logs"
@@ -4009,31 +4025,161 @@ cli_allow_firewalld_action() {
     return 1
 }
 
+cli_allow_port_in_spec() {
+    local port="$1" spec="$2" part lo hi
+    local IFS=','
+    for part in $spec; do
+        if [[ "$part" == *:* ]]; then
+            lo="${part%%:*}"
+            hi="${part#*:}"
+            if [[ "$lo" =~ ^[0-9]+$ && "$hi" =~ ^[0-9]+$ ]]; then
+                if ((10#$port >= 10#$lo && 10#$port <= 10#$hi)); then
+                    return 0
+                fi
+            else
+                # Named/unknown range bound: fail closed (treat as possible match).
+                return 0
+            fi
+        elif [[ "$part" =~ ^[0-9]+$ ]]; then
+            if ((10#$port == 10#$part)); then
+                return 0
+            fi
+        else
+            # Named port (e.g. "ssh"): can't resolve reliably; fail closed.
+            return 0
+        fi
+    done
+    return 1
+}
+
+cli_allow_port_reachable() {
+    local proto="$1" port="$2"
+    local line jump_target rule_proto proto_negated dport_negated dport_spec dport_matches
+
+    while IFS= read -r line; do
+        [[ "$line" =~ ^-A[[:space:]]+INPUT[[:space:]] ]] || continue
+
+        # Strip quoted --comment payloads so their text (e.g. "-j ACCEPT")
+        # cannot spoof the -j / --dport / -s regexes below. iptables-save always
+        # quotes comments with double quotes.
+        line="$(printf '%s' "$line" | sed -E 's/--comment[[:space:]]+"([^"\\]|\\.)*" /--comment "" /g; s/--comment[[:space:]]+"([^"\\]|\\.)*"$/--comment ""/')"
+
+        jump_target=""
+        if [[ "$line" =~ (^|[[:space:]])-j[[:space:]]+([A-Za-z0-9_.-]+) ]]; then
+            jump_target="${BASH_REMATCH[2]}"
+        fi
+        [[ -n "$jump_target" ]] || continue
+
+        rule_proto=""
+        proto_negated=false
+        if [[ "$line" =~ (^|[[:space:]])(![[:space:]]+)?-p[[:space:]]+([A-Za-z0-9]+) ]]; then
+            [[ -n "${BASH_REMATCH[2]}" ]] && proto_negated=true
+            rule_proto="${BASH_REMATCH[3]}"
+        fi
+        if [[ -n "$rule_proto" ]]; then
+            if [[ "$proto_negated" == true ]]; then
+                if [[ "$rule_proto" == "$proto" || "$rule_proto" == "all" ]]; then
+                    continue
+                fi
+            else
+                if [[ "$rule_proto" != "$proto" && "$rule_proto" != "all" ]]; then
+                    continue
+                fi
+            fi
+        fi
+
+        dport_matches=true
+        dport_negated=false
+        dport_spec=""
+        if [[ "$line" =~ (^|[[:space:]])(![[:space:]]+)?--dports[[:space:]]+([^[:space:]]+) ]]; then
+            [[ -n "${BASH_REMATCH[2]}" ]] && dport_negated=true
+            dport_spec="${BASH_REMATCH[3]}"
+            if [[ "$dport_negated" == true ]]; then
+                cli_allow_port_in_spec "$port" "$dport_spec" && dport_matches=false || dport_matches=true
+            else
+                cli_allow_port_in_spec "$port" "$dport_spec" && dport_matches=true || dport_matches=false
+            fi
+        elif [[ "$line" =~ (^|[[:space:]])(![[:space:]]+)?--dport[[:space:]]+([^[:space:]]+) ]]; then
+            [[ -n "${BASH_REMATCH[2]}" ]] && dport_negated=true
+            dport_spec="${BASH_REMATCH[3]}"
+            if [[ "$dport_negated" == true ]]; then
+                cli_allow_port_in_spec "$port" "$dport_spec" && dport_matches=false || dport_matches=true
+            else
+                cli_allow_port_in_spec "$port" "$dport_spec" && dport_matches=true || dport_matches=false
+            fi
+        fi
+        [[ "$dport_matches" == true ]] || continue
+
+        case "$jump_target" in
+            ACCEPT)
+                # Only treat as generally reachable when no restricting selectors are present.
+                if [[ "$line" == *" -s "* || "$line" == *" -d "* || "$line" == *" -i "* || "$line" == *" -o "* || "$line" == *" -m "* ]]; then
+                    continue
+                fi
+                return 0
+                ;;
+            DROP|REJECT)
+                return 1
+                ;;
+            RETURN|LOG|NFLOG|ULOG|AUDIT|CONNMARK|MARK|SECMARK|CT|NOTRACK|TRACE|DSCP|TOS|TTL|TCPOPTSTRIP|SYNPROXY|TEE|CLASSIFY|CONNSECMARK|TCPMSS)
+                continue
+                ;;
+            *)
+                # Unknown jump target (custom chain): can't prove it is not a drop.
+                return 1
+                ;;
+        esac
+    done <<< "$(iptables -S INPUT 2>/dev/null || true)"
+
+    local policy_line
+    policy_line="$(iptables -S INPUT 2>/dev/null | head -n 1 || true)"
+    if [[ "$policy_line" == "-P INPUT ACCEPT" ]]; then
+        return 0
+    fi
+    return 1
+}
+
 # CLI --allow is exempt from the confirm-timer by design: a single additive,
 # verified rule with a deterministic exit code for automation.
 cli_allow_port_action() {
     local port="$1" proto="$2"
     create_snapshot_required "cli_allow_${port}_${proto}" || return 1
-    if [[ "$DRY_RUN" == false ]]; then
-        local _existing_rules _existing_line
-        _existing_rules="$(iptables -S INPUT 2>/dev/null || true)"
-        while IFS= read -r _existing_line; do
-            if [[ "$_existing_line" =~ ^-A\ INPUT\ -j\ (DROP|REJECT)( |$) ]]; then
-                log_warn "Appended ACCEPT may be shadowed by an existing DROP/REJECT rule in INPUT; review rule order."
-                break
-            fi
-        done <<< "$_existing_rules"
+    local snap=""
+    snap="$(snapshot_latest_path)"
+
+    local existed=false
+    if [[ "$DRY_RUN" == false ]] && iptables -t filter -C INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null; then
+        existed=true
     fi
-    if apply_rule_idempotent filter A "" INPUT -p "$proto" --dport "$port" -j ACCEPT; then
-        if [[ "$DRY_RUN" == true ]]; then
-            log_dryrun "Inbound port ${port}/${proto} would be allowed on INPUT (simulated)."
-        else
-            log_success "Inbound port ${port}/${proto} allowed on INPUT."
+
+    if [[ "$existed" == false ]]; then
+        if ! apply_rule_idempotent filter A "" INPUT -p "$proto" --dport "$port" -j ACCEPT; then
+            log_error "Failed to allow port ${port}/${proto}."
+            return 1
         fi
-        return 0
     fi
-    log_error "Failed to allow port ${port}/${proto}."
-    return 1
+
+    # Post-check: verify the port is actually reachable by first-match semantics.
+    if [[ "$DRY_RUN" == false ]]; then
+        if ! cli_allow_port_reachable "$proto" "$port"; then
+            if [[ "$existed" == false ]]; then
+                log_error "Port ${port}/${proto} rule was added but is shadowed by an earlier INPUT rule; rolling back."
+                rollback_to_latest_snapshot || true
+            else
+                log_error "An ACCEPT rule for ${port}/${proto} exists but is shadowed by an earlier INPUT rule; port is NOT effectively allowed."
+            fi
+            return 1
+        fi
+    fi
+
+    if [[ "$DRY_RUN" == true ]]; then
+        log_dryrun "Inbound port ${port}/${proto} would be allowed on INPUT (simulated)."
+    elif [[ "$existed" == true ]]; then
+        log_success "Inbound port ${port}/${proto} is already allowed on INPUT (verified reachable)."
+    else
+        log_success "Inbound port ${port}/${proto} allowed on INPUT (verified reachable)."
+    fi
+    return 0
 }
 
 cli_allow_port() {
@@ -4074,11 +4220,6 @@ main_menu() {
         clear_screen
         print_banner "LINUX FIREWALL MANAGER v${SCRIPT_VERSION}" "Interactive Firewall & NAT Administration CLI"
         print_status_bar
-        local dms_menu_label="OFF"
-        if [[ "$DEADMAN_ENABLED" == true ]]; then
-            dms_menu_label="ON"
-            deadman_available || dms_menu_label="ON (unavailable)"
-        fi
         echo "    1) Firewall Status & Backend Detection"
         echo "    2) Backend Conflict Management / Selection"
         echo "    3) Tables & Chains (filter / nat / mangle / raw / security)"
@@ -4088,13 +4229,12 @@ main_menu() {
         echo "    7) Default Policy, Flush & Clean Reset"
         echo "    8) Snapshot & Rollback Manager"
         echo "    9) Save Rules Permanently (Persistence)"
-        echo "    D) Dead-man's Switch (external auto-rollback): ${dms_menu_label}"
         echo "    ?) Help & CLI Usage Summary"
         echo "    0) Exit"
         print_separator
 
         rc=0
-        safe_read -p "  Select an option [0-9/?/D]: " choice || rc=$?
+        safe_read -p "  Select an option [0-9/?]: " choice || rc=$?
         if ((rc != 0)) || is_exit_choice "$choice"; then
             echo ""
             log_info "Goodbye!"
@@ -4125,37 +4265,6 @@ main_menu() {
                 fi
                 pause_and_clear "Press [Enter] to return to the main menu..."
                 ;;
-            D|d)
-                clear_screen
-                print_banner "DEAD-MAN'S SWITCH" "External auto-rollback job (systemd-run)"
-                print_status_bar
-                show_deadman_status
-                echo ""
-                if [[ "$DEADMAN_ENABLED" == true ]]; then
-                    if confirm "Disable the dead-man's switch? (in-process timer still applies)"; then
-                        DEADMAN_ENABLED=false
-                        if save_deadman_state; then
-                            if [[ "$DRY_RUN" == true ]]; then
-                                log_dryrun "Dead-man's switch would be DISABLED (not saved in dry-run)."
-                            else
-                                log_success "Dead-man's switch DISABLED and saved."
-                            fi
-                        fi
-                    fi
-                else
-                    if confirm "Enable the dead-man's switch? (external rollback job on confirm-timer)"; then
-                        DEADMAN_ENABLED=true
-                        if save_deadman_state; then
-                            if [[ "$DRY_RUN" == true ]]; then
-                                log_dryrun "Dead-man's switch would be ENABLED (not saved in dry-run)."
-                            else
-                                log_success "Dead-man's switch ENABLED and saved."
-                            fi
-                        fi
-                    fi
-                fi
-                pause_and_clear "Press [Enter] to return to the main menu..."
-                ;;
             "?"|h|H|help|HELP)
                 clear_screen
                 show_help
@@ -4183,7 +4292,7 @@ set_action() {
 
 main() {
     check_bash_version
-    local action_arg="" action_arg2=""
+    local action_arg=""
 
     while (($# > 0)); do
         case "$1" in
@@ -4200,16 +4309,6 @@ main() {
                     shift
                 fi
                 shift
-                ;;
-            --rollback-scheduled)
-                set_action "rollback-scheduled"
-                if [[ -z "${2:-}" || -z "${3:-}" ]]; then
-                    log_error "--rollback-scheduled requires <snapshot> <unit> arguments."
-                    exit 1
-                fi
-                action_arg="$2"
-                action_arg2="$3"
-                shift 2
                 ;;
             --allow)
                 set_action "allow"
@@ -4234,7 +4333,6 @@ main() {
     setup_signal_traps
     detect_environment
     init_dirs
-    load_deadman_state
     detect_firewalls
 
     case "$ACTION" in
@@ -4242,7 +4340,6 @@ main() {
         status)   show_firewall_status ;;
         allow)    cli_allow_port "$action_arg" ;;
         rollback) guard_frontend_conflict && with_mutation_lock rollback_snapshot "$action_arg" ;;
-        rollback-scheduled) with_mutation_lock scheduled_rollback_action "$action_arg" "$action_arg2" ;;
         save)     save_persistent ;;
         verify)   verify_firewall ;;
         "")       main_menu ;;
