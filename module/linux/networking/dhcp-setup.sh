@@ -8,8 +8,16 @@
 
 # Reminder: This script are still in development and some feature maybe not included or build yet
 
-# Model that help building this script: GPT-6 Luna, DeepSeek V4.1 Flash, SubQ Savant 1.4, Crux Alpha Stealth Model, Beam 1.0 Contributor
+# Model that help building this script: GPT-6 Luna, DeepSeek V4.1 Flash, SubQ Savant 1.4, Crux Alpha Stealth Model, Beam 1.0 Contributor, Glyph Cluster
 
+
+# ----------------------------- Security Environment Hardening -----------------
+unset CDPATH ENV BASH_ENV GLOBIGNORE LD_PRELOAD LD_LIBRARY_PATH \
+      PYTHONPATH PYTHONSTARTUP PYTHONHOME PERL5OPT RUBYOPT TMPDIR 2>/dev/null || true
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+IFS=$' \t\n'
+umask 027
+hash -r 2>/dev/null || true
 
 # ----------------------------- UI Colors & Formatting -------------------------
 RED='\033[0;31m'
@@ -23,6 +31,9 @@ RESET='\033[0m'
 
 DHCPD_CONF_OVERRIDE="${DHCPD_CONF_OVERRIDE:-${DHCPD_CONF:-}}"
 DHCPD_CONF="${DHCPD_CONF_OVERRIDE:-/etc/dhcp/dhcpd.conf}"
+AUDIT_LOG_PATH="${DHCP_SETUP_AUDIT_LOG:-/var/log/dhcp-setup.log}"
+DHCPD_LEASE_FILE="${DHCPD_LEASE_FILE:-}"
+SCRIPT_TMP_DIR=""
 
 # ----------------------------- Helper Functions -------------------------------
 
@@ -46,6 +57,160 @@ log_error()   { echo -e "  ${RED}${BOLD}[ERROR]${RESET}   $1"; }
 is_cancel() {
     local val="${1,,}"
     [[ "$val" =~ ^(c|cancel|q|quit|exit)$ ]]
+}
+
+safe_read() {
+    local __sr_prompt="" __sr_var="" __sr_rc=0
+    if [[ "${1:-}" == "-p" ]]; then
+        __sr_prompt="$2"
+        __sr_var="$3"
+    else
+        __sr_var="$1"
+    fi
+
+    while true; do
+        __sr_rc=0
+        if [ -n "$__sr_prompt" ]; then
+            read -r -p "$__sr_prompt" "$__sr_var" || __sr_rc=$?
+        else
+            read -r "$__sr_var" || __sr_rc=$?
+        fi
+
+        if (( __sr_rc == 0 )); then
+            reset_interrupt_guard
+            return 0
+        elif (( __sr_rc > 128 )); then
+            continue
+        else
+            printf -v "$__sr_var" '%s' ""
+            if [ -t 0 ]; then
+                echo ""
+                log_warn "EOF input (Ctrl+D) ignored. Use the exit menu option or press Ctrl+C to quit."
+                continue
+            fi
+            return "$__sr_rc"
+        fi
+    done
+}
+
+# ----------------------------- Interrupt & Signal Protection ------------------
+
+INTERRUPT_WINDOW="${DHCP_INTERRUPT_WINDOW:-5}"
+INTERRUPT_ARMED=0
+INTERRUPT_ARMED_AT=0
+INTERRUPT_FIRST_SIGNAL=""
+
+reset_interrupt_guard() {
+    INTERRUPT_ARMED=0
+    INTERRUPT_ARMED_AT=0
+    INTERRUPT_FIRST_SIGNAL=""
+}
+
+is_interrupt_armed() {
+    if (( INTERRUPT_ARMED == 1 )); then
+        if (( (SECONDS - INTERRUPT_ARMED_AT) <= INTERRUPT_WINDOW )); then
+            return 0
+        fi
+        reset_interrupt_guard
+    fi
+    return 1
+}
+
+graceful_interrupt_exit() {
+    local status="${1:-130}"
+    echo ""
+    if (( MUTATION_ACTIVE == 1 )); then
+        log_warn "Exit confirmation received during an active transaction; rolling back DHCP configuration..."
+        mutation_restore_changed || true
+        mutation_cleanup_candidates
+        MUTATION_ACTIVE=0
+        mutation_release_lock
+    else
+        log_warn "Exit confirmation received (second Ctrl+C). Stopping script safely..."
+    fi
+    cleanup_on_exit 2>/dev/null || true
+    trap - INT TERM HUP QUIT EXIT
+    exit "$status"
+}
+
+handle_interrupt_signal() {
+    local sig="$1"
+
+    if [[ "$sig" == "INT" ]] && is_interrupt_armed; then
+        graceful_interrupt_exit 130
+    fi
+
+    INTERRUPT_ARMED=1
+    INTERRUPT_ARMED_AT="$SECONDS"
+    INTERRUPT_FIRST_SIGNAL="$sig"
+
+    echo ""
+    if [[ "$sig" == "INT" ]]; then
+        log_warn "Ctrl+C (SIGINT) interrupt detected. Script will not exit immediately."
+    else
+        log_warn "Interrupt signal SIG${sig} detected. Script will not exit immediately."
+    fi
+
+    if (( MUTATION_ACTIVE == 1 )); then
+        log_warn "WARNING: A DHCP configuration transaction is active (automatic rollback will run if terminated)."
+    fi
+
+    log_info "Press ${BOLD}Ctrl+C${RESET} again within ${BOLD}${INTERRUPT_WINDOW} seconds${RESET} to exit, or continue input to keep running."
+}
+
+setup_signal_traps() {
+    trap 'handle_interrupt_signal INT'  INT
+    trap 'handle_interrupt_signal TERM' TERM
+    trap 'handle_interrupt_signal HUP'  HUP
+    trap 'handle_interrupt_signal QUIT' QUIT
+    trap 'cleanup_on_exit' EXIT
+}
+
+cleanup_on_exit() {
+    if [ -n "${SCRIPT_TMP_DIR:-}" ] && [ -d "${SCRIPT_TMP_DIR:-}" ] && [ ! -L "${SCRIPT_TMP_DIR:-}" ]; then
+        rm -rf -- "$SCRIPT_TMP_DIR"
+    fi
+    SCRIPT_TMP_DIR=""
+}
+
+trim_ws() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "$s"
+}
+
+sanitize_terminal_text() {
+    local input="${1:-}"
+    printf '%s' "$input" | LC_ALL=C awk '
+        {
+            gsub(/\033\[[0-9;?]*[ -\/]*[@-~]/, "")
+            gsub(/\033\][^\007\033]*(\007|\033\\)/, "")
+            gsub(/[[:cntrl:]]/, "")
+            printf "%s", $0
+        }
+    '
+}
+
+audit_log() {
+    local action="$1" detail="${2:-}"
+    local log_dir actor ts safe_action safe_detail
+    log_dir=$(dirname "$AUDIT_LOG_PATH")
+    [ -L "$log_dir" ] && return 1
+    [ -L "$AUDIT_LOG_PATH" ] && return 1
+    mkdir -p -- "$log_dir" 2>/dev/null || return 1
+    actor="${SUDO_USER:-root}"
+    [ -z "$actor" ] && actor="root"
+    safe_action=$(sanitize_terminal_text "$action")
+    safe_detail=$(sanitize_terminal_text "$detail")
+    ts=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo "unknown-time")
+    (
+        umask 077
+        printf '%s pid=%s actor=%s uid=%s action=%s detail="%s"\n' \
+            "$ts" "$$" "$actor" "${EUID:-unknown}" "$safe_action" "$safe_detail" >> "$AUDIT_LOG_PATH"
+    ) 2>/dev/null || return 1
+    chmod 600 -- "$AUDIT_LOG_PATH" 2>/dev/null || true
+    return 0
 }
 
 # --- BUG FIX helpers: IPv4 validation & correct broadcast computation ---------
@@ -152,6 +317,95 @@ default_subnet_values() {
     printf '%s|%s|%s\n' "$(int_to_ipv4 "$start")" "$(int_to_ipv4 "$end")" "$(int_to_ipv4 "$gateway")"
 }
 
+# Calculate subnet details from an IP + mask (CIDR or dotted netmask).
+calc_ipv4_subnet() {
+    local ip="$1" mask_input="$2" parsed prefix netmask
+    local ip_int mask_int net_int bcast_int first last total_hosts usable_hosts
+
+    is_valid_ipv4 "$ip" || { log_error "Invalid IPv4 address: $ip"; return 1; }
+
+    if [[ "$mask_input" == /* ]]; then
+        parsed=$(parse_mask_or_cidr "$mask_input") || { log_error "Invalid CIDR: $mask_input"; return 1; }
+    elif [[ "$mask_input" =~ ^[0-9]{1,2}$ ]]; then
+        parsed=$(parse_mask_or_cidr "/$mask_input") || { log_error "Invalid prefix: $mask_input"; return 1; }
+    else
+        if ! is_valid_netmask "$mask_input"; then
+            log_error "Invalid netmask: $mask_input"
+            return 1
+        fi
+        parsed=$(parse_mask_or_cidr "$mask_input") || { log_error "Invalid netmask: $mask_input"; return 1; }
+    fi
+
+    prefix="${parsed%|*}"
+    netmask="${parsed#*|}"
+
+    if (( 10#$prefix < 1 || 10#$prefix > 30 )); then
+        log_error "Prefix /$prefix out of DHCP range (/1 through /30)."
+        return 1
+    fi
+
+    ip_int=$(ipv4_to_int "$ip") || return 1
+    mask_int=$(ipv4_to_int "$netmask") || return 1
+    net_int=$(( ip_int & mask_int ))
+    bcast_int=$(( net_int | (~mask_int & 0xFFFFFFFF) ))
+    first=$(( net_int + 1 ))
+    last=$(( bcast_int - 1 ))
+    total_hosts=$(( 1 << (32 - 10#$prefix) ))
+    usable_hosts=$(( total_hosts - 2 ))
+    (( usable_hosts < 0 )) && usable_hosts=0
+
+    echo ""
+    print_separator
+    echo -e "  ${BOLD}IPv4 Subnet Calculation${RESET}"
+    print_separator
+    printf "    %-22s : %s\n" "Input IP" "$ip"
+    printf "    %-22s : %s\n" "Netmask (dotted)" "$netmask"
+    printf "    %-22s : /%s\n" "Prefix length" "$prefix"
+    printf "    %-22s : %s\n" "Network address" "$(int_to_ipv4 "$net_int")"
+    printf "    %-22s : %s\n" "Broadcast address" "$(int_to_ipv4 "$bcast_int")"
+    printf "    %-22s : %s\n" "First usable host" "$(int_to_ipv4 "$first")"
+    printf "    %-22s : %s\n" "Last usable host" "$(int_to_ipv4 "$last")"
+    printf "    %-22s : %s\n" "Total addresses" "$total_hosts"
+    printf "    %-22s : %s\n" "Usable hosts" "$usable_hosts"
+    print_separator
+    return 0
+}
+
+# parse mask or cidr helper (needed by calc_ipv4_subnet)
+parse_mask_or_cidr() {
+    local input="${1#/}" prefix mask
+    if [[ "$input" =~ ^[0-9]{1,2}$ ]]; then
+        mask=$(cidr_to_netmask "$input") || return 1
+        printf '%d|%s\n' "$((10#$input))" "$mask"
+    else
+        prefix=$(netmask_to_cidr "$1") || return 1
+        printf '%d|%s\n' "$prefix" "$1"
+    fi
+}
+
+cidr_to_netmask() {
+    local prefix="$1" mask_int
+    [[ "$prefix" =~ ^[0-9]+$ ]] && (( 10#$prefix >= 1 && 10#$prefix <= 30 )) || return 1
+    mask_int=$(( (0xFFFFFFFF << (32 - 10#$prefix)) & 0xFFFFFFFF ))
+    int_to_ipv4 "$mask_int"
+}
+
+netmask_to_cidr() {
+    is_valid_ipv4 "$1" || return 1
+    local mask prefix=0 bit_seen_zero=0 i
+    mask=$(ipv4_to_int "$1") || return 1
+    for (( i=31; i>=0; i-- )); do
+        if (( (mask >> i) & 1 )); then
+            (( bit_seen_zero == 0 )) || return 1
+            prefix=$((prefix + 1))
+        else
+            bit_seen_zero=1
+        fi
+    done
+    (( prefix >= 1 && prefix <= 30 )) || return 1
+    printf '%d\n' "$prefix"
+}
+
 is_valid_lease_time() {
     [[ "$1" =~ ^[1-9][0-9]{0,9}$ ]]
 }
@@ -187,6 +441,19 @@ has_required_directive() {
     grep -qE "$pattern" "$config_file" 2>/dev/null
 }
 
+# Compute hex SHA-256 digest of a regular file
+compute_sha256() {
+    local file="$1"
+    [ -f "$file" ] && [ ! -L "$file" ] || return 1
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum -- "$file" | awk '{print $1}'
+    elif command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 "$file" 2>/dev/null | awk '{print $NF}'
+    else
+        return 1
+    fi
+}
+
 make_candidate_file() {
     local target="$1" result_var="$2" dir tmp
     dir=$(dirname "$target")
@@ -198,12 +465,14 @@ make_candidate_file() {
 
 install_candidate_file() {
     local candidate="$1" target="$2"
-    if [ -f "$target" ]; then
-        chmod --reference="$target" "$candidate" 2>/dev/null || chmod 644 "$candidate" || return 1
-        chown --reference="$target" "$candidate" 2>/dev/null || true
-    else
-        chmod 644 "$candidate" || return 1
+    if [ -L "$target" ]; then
+        log_error "Refusing to overwrite symlink target: $target"
+        return 1
     fi
+    mkdir -p "$(dirname "$target")" || return 1
+    chmod 644 "$candidate" || return 1
+    # Enforce least-privilege ceiling: never allow world write or group/other write
+    chmod go-w,o-rwx -- "$candidate" || return 1
     mv -f "$candidate" "$target" || return 1
     mutation_unregister_candidate "$candidate"
     mutation_mark_changed "$target" || true
@@ -211,16 +480,44 @@ install_candidate_file() {
 }
 
 create_backup_file() {
-    local source="$1" backup="$2" dir tmp
+    local source="$1" backup="$2" dir tmp sha_file sha_tmp digest
     dir=$(dirname "$backup")
+    if [ -L "$source" ] || [ ! -f "$source" ]; then
+        log_error "Refusing to back up missing or symlink source: $source"
+        return 1
+    fi
+    if [ -L "$backup" ]; then
+        log_error "Refusing to write backup to symlink: $backup"
+        return 1
+    fi
+    mkdir -p "$dir" || return 1
     tmp=$(mktemp "${dir}/.dhcp-setup-backup.XXXXXX") || return 1
     mutation_register_candidate "$tmp"
-    if ! cp -p "$source" "$tmp" || ! mv -f "$tmp" "$backup"; then
+    if ! cp -p "$source" "$tmp" || ! chmod 600 -- "$tmp"; then
+        rm -f "$tmp"
+        mutation_unregister_candidate "$tmp"
+        return 1
+    fi
+    if ! mv -f "$tmp" "$backup"; then
         rm -f "$tmp"
         mutation_unregister_candidate "$tmp"
         return 1
     fi
     mutation_unregister_candidate "$tmp"
+
+    # Write SHA-256 integrity sidecar for tamper detection
+    sha_file="${backup}.sha256"
+    if [ ! -L "$sha_file" ] && digest=$(compute_sha256 "$backup"); then
+        sha_tmp=$(mktemp "${dir}/.dhcp-setup-sha.XXXXXX") || return 0
+        mutation_register_candidate "$sha_tmp"
+        if printf '%s  %s\n' "$digest" "$(basename "$backup")" > "$sha_tmp" && chmod 600 -- "$sha_tmp"; then
+            mv -f "$sha_tmp" "$sha_file" 2>/dev/null || rm -f "$sha_tmp"
+        else
+            rm -f "$sha_tmp"
+        fi
+        mutation_unregister_candidate "$sha_tmp"
+    fi
+    return 0
 }
 
 restore_config_file() {
@@ -349,15 +646,12 @@ with_mutation_lock() {
     MUTATION_BACKUPS=()
     MUTATION_EXISTED=()
     MUTATION_CHANGED=()
-    MUTATION_OLD_INT=$(trap -p INT)
-    MUTATION_OLD_TERM=$(trap -p TERM)
-    trap 'mutation_signal INT' INT
-    trap 'mutation_signal TERM' TERM
+    setup_signal_traps
 
     "$@" || action_rc=$?
     if [ "$action_rc" -ne 0 ]; then mutation_restore_changed || cleanup_rc=1; fi
     mutation_cleanup_candidates
-    mutation_restore_traps
+    setup_signal_traps
     MUTATION_ACTIVE=0
     flock -u "$MUTATION_LOCK_FD" 2>/dev/null || cleanup_rc=1
     eval "exec ${MUTATION_LOCK_FD}>&-"
@@ -369,7 +663,7 @@ with_mutation_lock() {
 # Pause and clear screen before returning to main menu
 pause_and_clear() {
     echo ""
-    read -p "  Press [Enter] to return to the main menu..." _
+    safe_read -p "  Press [Enter] to return to the main menu..." _
     clear
 }
 
@@ -379,6 +673,42 @@ check_root() {
     if [ "$EUID" -ne 0 ]; then
         log_error "This script must be run as root. Please run with sudo."
         exit 1
+    fi
+}
+
+check_bash_version() {
+    if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 2) )); then
+        log_error "Bash 4.2+ is required (detected ${BASH_VERSION})."
+        exit 1
+    fi
+}
+
+validate_safe_abs_path() {
+    local label="$1" path="$2"
+    [ -n "$path" ] || return 1
+    [[ "$path" == /* && "$path" != "/" ]] || return 1
+    [[ "$path" != *$'\n'* && "$path" != *$'\t'* ]] || return 1
+    [[ "$path" != *".."* ]] || return 1
+    return 0
+}
+
+check_path_symlink_safety() {
+    local label="$1" path="$2" parent
+    parent=$(dirname "$path")
+    [ -L "$path" ] && { log_error "Security error: ${label} cannot be a symlink (${path})."; return 1; }
+    [ -L "$parent" ] && { log_error "Security error: parent of ${label} cannot be a symlink (${parent})."; return 1; }
+    return 0
+}
+
+validate_runtime_paths() {
+    local p
+    for p in "$DHCPD_CONF" "$MUTATION_LOCK_PATH" "$AUDIT_LOG_PATH"; do
+        validate_safe_abs_path "path" "$p" || { log_error "Invalid path: $p"; exit 1; }
+        check_path_symlink_safety "path" "$p" || exit 1
+    done
+    if [ -n "${IFACE_CONFIG_FILE:-}" ]; then
+        validate_safe_abs_path "IFACE_CONFIG_FILE" "$IFACE_CONFIG_FILE" || { log_error "Invalid interface config path."; exit 1; }
+        check_path_symlink_safety "IFACE_CONFIG_FILE" "$IFACE_CONFIG_FILE" || exit 1
     fi
 }
 
@@ -499,11 +829,16 @@ detect_package_manager() {
     echo -e "${BLUE}${BOLD}  Detecting System Distribution & Package Manager...${RESET}"
 
     local os_id="" os_like="" os_name=""
-    if [ -r /etc/os-release ]; then
-        . /etc/os-release
-        os_id="${ID:-}"
-        os_like="${ID_LIKE:-}"
-        os_name="${PRETTY_NAME:-${NAME:-}}"
+    local os_release_file="/etc/os-release"
+    if [ -L "$os_release_file" ]; then
+        os_release_file=$(readlink -f -- "$os_release_file" 2>/dev/null) || os_release_file=""
+    fi
+    if [ -n "$os_release_file" ] && [ -r "$os_release_file" ] && [ -f "$os_release_file" ]; then
+        # Safely parse os-release without sourcing it
+        os_id=$(grep -E '^ID=' "$os_release_file" 2>/dev/null | head -1 | cut -d= -f2- | tr -d '"' | tr -d "'")
+        os_like=$(grep -E '^ID_LIKE=' "$os_release_file" 2>/dev/null | head -1 | cut -d= -f2- | tr -d '"' | tr -d "'")
+        os_name=$(grep -E '^PRETTY_NAME=' "$os_release_file" 2>/dev/null | head -1 | cut -d= -f2- | tr -d '"' | tr -d "'")
+        [ -z "$os_name" ] && os_name=$(grep -E '^NAME=' "$os_release_file" 2>/dev/null | head -1 | cut -d= -f2- | tr -d '"' | tr -d "'")
         DISTRO_NAME="${os_name:-Unknown}"
     fi
 
@@ -530,6 +865,14 @@ detect_package_manager() {
     }
 
     select_dhcpd_conf_path "$PKG_MGR" "$DISTRO_FAMILY"
+
+    if [ -z "${DHCPD_LEASE_FILE}" ]; then
+        if [[ "$DISTRO_FAMILY" == "debian" ]]; then
+            DHCPD_LEASE_FILE="/var/lib/dhcp/dhcpd.leases"
+        else
+            DHCPD_LEASE_FILE="/var/lib/dhcpd/dhcpd.leases"
+        fi
+    fi
 
     log_success "OS Detected:      ${GREEN}${DISTRO_NAME}${RESET}"
     log_success "Package Manager:  ${GREEN}${PKG_MGR}${RESET}"
@@ -1123,6 +1466,7 @@ EOF
     else
         log_success "New subnets appended to ${GREEN}${DHCPD_CONF}${RESET}"
     fi
+    audit_log "configure_dhcp" "mode=${config_mode} interfaces=${selected_ifaces} subnets=${#subnets[@]}" || true
     if [ -n "$IFACE_CONFIG_FILE" ]; then
         log_success "Updated interface binding in ${IFACE_CONFIG_FILE}"
     fi
@@ -1846,16 +2190,362 @@ EOF
 }
 
 # ==============================================================================
+# MENU OPTION 11: IPv4 Subnet Calculator
+# ==============================================================================
+
+subnet_calculator() {
+    clear
+    print_banner
+    echo -e "${BLUE}${BOLD}  [Option 11] IPv4 Subnet Calculator${RESET}"
+    print_separator
+    echo -e "  ${DIM}Tip: Type 'c' or 'cancel' to return to the main menu.${RESET}\n"
+
+    local ip mask
+    while true; do
+        read -p "  IP Address [192.168.1.10]: " ip
+        if is_cancel "$ip"; then return; fi
+        [ -z "$ip" ] && ip="192.168.1.10"
+        is_valid_ipv4 "$ip" && break
+        log_error "Invalid IPv4 address."
+    done
+
+    while true; do
+        read -p "  Netmask or CIDR [255.255.255.0 or /24]: " mask
+        if is_cancel "$mask"; then return; fi
+        [ -z "$mask" ] && mask="255.255.255.0"
+        calc_ipv4_subnet "$ip" "$mask" && break
+        log_error "Invalid mask/CIDR. Try again."
+    done
+}
+
+# ==============================================================================
+# MENU OPTION 12: DHCP Service Management
+# ==============================================================================
+
+service_management_menu() {
+    clear
+    print_banner
+    echo -e "${BLUE}${BOLD}  [Service Management] DHCP Service Control${RESET}"
+    print_separator
+
+    while true; do
+        echo ""
+        if command -v systemctl >/dev/null 2>&1; then
+            local svc_state
+            if systemctl is-active --quiet "$DHCP_SERVICE" 2>/dev/null; then
+                svc_state="${GREEN}active (running)${RESET}"
+            else
+                svc_state="${RED}inactive${RESET}"
+            fi
+            echo -e "  Service: ${CYAN}${DHCP_SERVICE}${RESET}  Status: ${svc_state}"
+        fi
+        print_separator
+        echo -e "  ${CYAN}1${RESET}) Start service"
+        echo -e "  ${CYAN}2${RESET}) Stop service"
+        echo -e "  ${CYAN}3${RESET}) Restart service"
+        echo -e "  ${CYAN}4${RESET}) Reload service"
+        echo -e "  ${CYAN}5${RESET}) Enable on boot"
+        echo -e "  ${CYAN}6${RESET}) Disable on boot"
+        echo -e "  ${CYAN}0${RESET}) Back to main menu"
+        print_separator
+        safe_read -p "  Select [0-6]: " svc_choice
+        case "$svc_choice" in
+            1)
+                systemctl start "$DHCP_SERVICE" 2>&1 && log_success "Service started." || log_error "Failed to start service."
+                pause_and_clear
+                ;;
+            2)
+                systemctl stop "$DHCP_SERVICE" 2>&1 && log_success "Service stopped." || log_error "Failed to stop service."
+                pause_and_clear
+                ;;
+            3)
+                systemctl restart "$DHCP_SERVICE" 2>&1 && log_success "Service restarted." || log_error "Failed to restart service."
+                pause_and_clear
+                ;;
+            4)
+                systemctl reload "$DHCP_SERVICE" 2>&1 && log_success "Service reloaded." || log_error "Failed to reload service."
+                pause_and_clear
+                ;;
+            5)
+                systemctl enable "$DHCP_SERVICE" 2>&1 && log_success "Service enabled on boot." || log_error "Failed to enable service."
+                pause_and_clear
+                ;;
+            6)
+                systemctl disable "$DHCP_SERVICE" 2>&1 && log_success "Service disabled on boot." || log_error "Failed to disable service."
+                pause_and_clear
+                ;;
+            0|q|Q|c|C)
+                clear
+                return 0
+                ;;
+            *)
+                log_error "Invalid choice."
+                sleep 1
+                clear
+                ;;
+        esac
+    done
+}
+
+# ==============================================================================
+# MENU OPTION 13: Host Reservations CRUD
+# ==============================================================================
+
+list_host_reservations() {
+    if [ ! -f "$DHCPD_CONF" ]; then
+        log_warn "No configuration file found."
+        return 1
+    fi
+    echo ""
+    print_separator
+    echo -e "  ${BOLD}Host Reservations in ${DHCPD_CONF}${RESET}"
+    print_separator
+    local in_host=0 name="" mac="" ip=""
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^[[:space:]]*host[[:space:]]+([^[:space:]{]+) ]]; then
+            name="${BASH_REMATCH[1]}"
+            in_host=1
+            mac=""
+            ip=""
+        elif (( in_host == 1 )); then
+            if [[ "$line" =~ hardware[[:space:]]+ethernet[[:space:]]+([0-9A-Fa-f:]+) ]]; then
+                mac="${BASH_REMATCH[1]}"
+            fi
+            if [[ "$line" =~ fixed-address[[:space:]]+([0-9.]+) ]]; then
+                ip="${BASH_REMATCH[1]}"
+            fi
+            if [[ "$line" == *"}"* ]]; then
+                printf "  %-20s %-20s %s\n" "$name" "${mac:-N/A}" "${ip:-N/A}"
+                in_host=0
+            fi
+        fi
+    done < "$DHCPD_CONF"
+    print_separator
+}
+
+add_host_reservation() {
+    clear
+    print_banner
+    echo -e "${BLUE}${BOLD}  [Add Host Reservation]${RESET}"
+    print_separator
+
+    local hostname mac ip
+    while true; do
+        read -p "  Hostname: " hostname
+        if is_cancel "$hostname"; then return; fi
+        [ -n "$hostname" ] && break
+        log_error "Hostname cannot be empty."
+    done
+
+    while true; do
+        read -p "  MAC address (aa:bb:cc:dd:ee:ff): " mac
+        if is_cancel "$mac"; then return; fi
+        [ -n "$mac" ] && break
+        log_error "MAC cannot be empty."
+    done
+
+    while true; do
+        read -p "  Fixed IP address: " ip
+        if is_cancel "$ip"; then return; fi
+        if is_valid_ipv4 "$ip"; then break; fi
+        log_error "Invalid IPv4 address."
+    done
+
+    if [ ! -f "$DHCPD_CONF" ]; then
+        log_error "Configuration file does not exist. Create one first (option 3)."
+        return 1
+    fi
+
+    with_mutation_lock _add_host_reservation_tx "$hostname" "$mac" "$ip" || true
+}
+
+_add_host_reservation_tx() {
+    local hostname="$1" mac="$2" ip="$3"
+    local ts candidate backup
+    ts="$(date +%Y%m%d%H%M%S)_$$"
+    backup="${DHCPD_CONF}.bak.${ts}"
+    mutation_register_snapshot "$DHCPD_CONF" "$backup" 1
+    create_backup_file "$DHCPD_CONF" "$backup" || { log_error "Could not back up config."; return 1; }
+
+    make_candidate_file "$DHCPD_CONF" candidate || return 1
+    cp -p "$DHCPD_CONF" "$candidate" || { rm -f "$candidate"; return 1; }
+
+    cat >> "$candidate" <<EOF
+
+# Host reservation added by dhcp-setup.sh on $(date)
+host ${hostname} {
+    hardware ethernet ${mac};
+    fixed-address ${ip};
+}
+EOF
+
+    if command -v dhcpd >/dev/null 2>&1; then
+        if ! dhcpd -t -cf "$candidate" 2>&1; then
+            rm -f "$candidate"
+            log_error "Syntax check failed; no changes applied."
+            return 1
+        fi
+        log_success "Syntax check PASSED."
+    fi
+
+    install_candidate_file "$candidate" "$DHCPD_CONF" || { rm -f "$candidate"; return 1; }
+    log_success "Host reservation '${hostname}' added."
+    audit_log "add_host_reservation" "host=${hostname} mac=${mac} ip=${ip}" || true
+}
+
+delete_host_reservation() {
+    clear
+    print_banner
+    echo -e "${BLUE}${BOLD}  [Delete Host Reservation]${RESET}"
+    print_separator
+    list_host_reservations
+
+    local target
+    safe_read -p "  Enter hostname to delete (or 'c' to cancel): " target
+    if is_cancel "$target"; then return; fi
+    [ -z "$target" ] && { log_warn "Cancelled."; return; }
+
+    if [ ! -f "$DHCPD_CONF" ]; then
+        log_error "Configuration file does not exist."
+        return 1
+    fi
+
+    with_mutation_lock _delete_host_reservation_tx "$target" || true
+}
+
+_delete_host_reservation_tx() {
+    local target="$1"
+    local ts candidate backup
+    ts="$(date +%Y%m%d%H%M%S)_$$"
+    backup="${DHCPD_CONF}.bak.${ts}"
+    mutation_register_snapshot "$DHCPD_CONF" "$backup" 1
+    create_backup_file "$DHCPD_CONF" "$backup" || { log_error "Could not back up config."; return 1; }
+
+    make_candidate_file "$DHCPD_CONF" candidate || return 1
+    # Remove the host block for target
+    awk -v host="$target" '
+        BEGIN { inblock=0; depth=0 }
+        {
+            line=$0
+            if (!inblock && line ~ /^[[:space:]]*host[[:space:]]+/) {
+                # extract name
+                n=split(line, f, /[[:space:]]+/)
+                # f[1] may be empty due leading spaces; find host keyword
+                for (i=1;i<=n;i++) if (f[i]=="host") { name=f[i+1]; break }
+                if (name == host) { inblock=1; depth=0 }
+            }
+            if (inblock) {
+                # track braces
+                o=gsub(/{/, "{")
+                c=gsub(/}/, "}")
+                depth += o - c
+                if (depth <= 0 && o+c>0) { inblock=0 }
+                next
+            }
+            print
+        }
+    ' "$DHCPD_CONF" > "$candidate"
+
+    if command -v dhcpd >/dev/null 2>&1; then
+        if ! dhcpd -t -cf "$candidate" 2>&1; then
+            rm -f "$candidate"
+            log_error "Syntax check failed; no changes applied."
+            return 1
+        fi
+    fi
+
+    install_candidate_file "$candidate" "$DHCPD_CONF" || { rm -f "$candidate"; return 1; }
+    log_success "Host reservation '${target}' deleted."
+    audit_log "delete_host_reservation" "host=${target}" || true
+}
+
+host_reservations_menu() {
+    clear
+    print_banner
+    echo -e "${BLUE}${BOLD}  [Host Reservations] Manage Static Host Entries${RESET}"
+    print_separator
+
+    while true; do
+        echo ""
+        echo -e "  ${CYAN}1${RESET}) List reservations"
+        echo -e "  ${CYAN}2${RESET}) Add reservation"
+        echo -e "  ${CYAN}3${RESET}) Delete reservation"
+        echo -e "  ${CYAN}0${RESET}) Back to main menu"
+        print_separator
+        safe_read -p "  Select [0-3]: " hr_choice
+        case "$hr_choice" in
+            1) list_host_reservations; pause_and_clear ;;
+            2) add_host_reservation; pause_and_clear ;;
+            3) delete_host_reservation; pause_and_clear ;;
+            0|q|Q|c|C) clear; return 0 ;;
+            *) log_error "Invalid choice."; sleep 1; clear ;;
+        esac
+    done
+}
+
+# ==============================================================================
+# MENU OPTION 14: Lease Viewer
+# ==============================================================================
+
+view_leases() {
+    clear
+    print_banner
+    echo -e "${BLUE}${BOLD}  [Lease Viewer] Active DHCP Leases${RESET}"
+    print_separator
+
+    local lease_file="${DHCPD_LEASE_FILE}"
+    if [ ! -f "$lease_file" ]; then
+        log_warn "Lease file not found: ${lease_file}"
+        log_info "The DHCP server may not have issued any leases yet."
+        return 1
+    fi
+
+    echo -e "  ${BOLD}Lease file:${RESET} ${CYAN}${lease_file}${RESET}"
+    print_separator
+    printf "  ${BOLD}%-16s %-20s %-18s %s${RESET}\n" "IP ADDRESS" "ENDS" "MAC ADDRESS" "HOSTNAME"
+    print_separator
+
+    local ip="" ends="" mac="" host="" in_lease=0
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^lease[[:space:]]+([0-9.]+)[[:space:]]*\{ ]]; then
+            ip="${BASH_REMATCH[1]}"
+            in_lease=1
+            ends=""
+            mac=""
+            host=""
+        elif (( in_lease == 1 )); then
+            if [[ "$line" =~ ^[[:space:]]*ends[[:space:]] ]]; then
+                ends=$(echo "$line" | sed -E 's/^[[:space:]]*ends[[:space:]]+//; s/;$//')
+            fi
+            if [[ "$line" =~ hardware[[:space:]]+ethernet[[:space:]]+([0-9A-Fa-f:]+) ]]; then
+                mac="${BASH_REMATCH[1]}"
+            fi
+            if [[ "$line" =~ client-hostname[[:space:]]+\"([^\"]+)\" ]]; then
+                host="${BASH_REMATCH[1]}"
+            fi
+            if [[ "$line" == "}" ]]; then
+                printf "  %-16s %-20s %-18s %s\n" "$ip" "${ends:-N/A}" "${mac:-N/A}" "${host:-N/A}"
+                in_lease=0
+            fi
+        fi
+    done < "$lease_file"
+    print_separator
+}
+
+# ==============================================================================
 # MAIN MENU LOOP
 # ==============================================================================
 
 main() {
+    check_bash_version
     check_root
+    setup_signal_traps
     clear
     print_banner
     detect_package_manager
+    validate_runtime_paths
     echo ""
-    read -p "  Press [Enter] to continue to the main menu..." _
+    safe_read -p "  Press [Enter] to continue to the main menu..." _
     clear
 
     while true; do
@@ -1874,9 +2564,13 @@ main() {
         echo -e "  ${CYAN}8${RESET}) DHCP Service Status"
         echo -e "  ${CYAN}9${RESET}) Detect Existing DHCP Configuration"
         echo -e "  ${CYAN}10${RESET}) Add Subnet(s) to Existing Config"
+        echo -e "  ${CYAN}11${RESET}) IPv4 Subnet Calculator"
+        echo -e "  ${CYAN}12${RESET}) DHCP Service Management"
+        echo -e "  ${CYAN}13${RESET}) Manage Host Reservations"
+        echo -e "  ${CYAN}14${RESET}) View DHCP Leases"
         echo -e "  ${RED}0${RESET}) Exit ${DIM}(or type 'c' / 'q')${RESET}"
         print_separator
-        read -p "  Enter your choice [0-10]: " choice
+        safe_read -p "  Enter your choice [0-14]: " choice
 
         case $choice in
             1)
@@ -1919,13 +2613,29 @@ main() {
                 with_mutation_lock add_subnet_to_existing || true
                 pause_and_clear
                 ;;
+            11)
+                subnet_calculator
+                pause_and_clear
+                ;;
+            12)
+                service_management_menu
+                pause_and_clear
+                ;;
+            13)
+                host_reservations_menu
+                pause_and_clear
+                ;;
+            14)
+                view_leases
+                pause_and_clear
+                ;;
             0|q|Q|c|C|exit|quit)
                 echo ""
                 log_info "Exiting DHCP Setup Tool. Goodbye!"
                 exit 0
                 ;;
             *)
-                log_error "Invalid choice. Please enter a number between 0-10."
+                log_error "Invalid choice. Please enter a number between 0-14."
                 sleep 1.2
                 clear
                 ;;
