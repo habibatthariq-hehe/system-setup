@@ -56,6 +56,9 @@ KEA_SVC=""
 KEA6_PKG=""
 KEA6_SVC=""
 KEA_GROUP="root"
+KEA_USER="root"
+KEA6_GROUP="root"
+KEA6_USER="root"
 
 # ----------------------------- Helper Functions -------------------------------
 
@@ -523,6 +526,150 @@ default_subnet_values() {
     printf '%s|%s|%s\n' "$(int_to_ipv4 "$start")" "$(int_to_ipv4 "$end")" "$(int_to_ipv4 "$gateway")"
 }
 
+# ----------------------------- IP Calculation Helpers (DHCPv4) ---------------
+
+# Calculate subnet details from an IP + mask (CIDR or dotted netmask).
+# Prints aligned network, broadcast, netmask, prefix, first/last usable, host counts.
+calc_ipv4_subnet() {
+    local ip="$1" mask_input="$2" parsed prefix netmask
+    local ip_int mask_int net_int bcast_int first last total_hosts usable_hosts
+
+    is_valid_ipv4 "$ip" || { log_error "Invalid IPv4 address: $ip"; return 1; }
+
+    if [[ "$mask_input" == /* ]]; then
+        parsed=$(parse_mask_or_cidr "$mask_input") || { log_error "Invalid CIDR: $mask_input"; return 1; }
+    elif [[ "$mask_input" =~ ^[0-9]{1,2}$ ]]; then
+        parsed=$(parse_mask_or_cidr "/$mask_input") || { log_error "Invalid prefix: $mask_input"; return 1; }
+    else
+        if ! is_valid_netmask "$mask_input"; then
+            log_error "Invalid netmask: $mask_input"
+            return 1
+        fi
+        parsed=$(parse_mask_or_cidr "$mask_input") || { log_error "Invalid netmask: $mask_input"; return 1; }
+    fi
+
+    prefix="${parsed%|*}"
+    netmask="${parsed#*|}"
+
+    if (( 10#$prefix < 1 || 10#$prefix > 30 )); then
+        log_error "Prefix /$prefix out of DHCP range (/1 through /30)."
+        return 1
+    fi
+
+    ip_int=$(ipv4_to_int "$ip") || return 1
+    mask_int=$(ipv4_to_int "$netmask") || return 1
+    net_int=$(( ip_int & mask_int ))
+    bcast_int=$(( net_int | (~mask_int & 0xFFFFFFFF) ))
+    first=$(( net_int + 1 ))
+    last=$(( bcast_int - 1 ))
+    total_hosts=$(( 1 << (32 - 10#$prefix) ))
+    usable_hosts=$(( total_hosts - 2 ))
+    (( usable_hosts < 0 )) && usable_hosts=0
+
+    echo ""
+    print_separator
+    printf '%s\n' "  ${BOLD}IPv4 Subnet Calculation${RESET}"
+    print_separator
+    printf "    %-22s : %s\n" "Input IP" "$ip"
+    printf "    %-22s : %s\n" "Netmask (dotted)" "$netmask"
+    printf "    %-22s : /%s\n" "Prefix length" "$prefix"
+    printf "    %-22s : %s\n" "Network address" "$(int_to_ipv4 "$net_int")"
+    printf "    %-22s : %s\n" "Broadcast address" "$(int_to_ipv4 "$bcast_int")"
+    printf "    %-22s : %s\n" "First usable host" "$(int_to_ipv4 "$first")"
+    printf "    %-22s : %s\n" "Last usable host" "$(int_to_ipv4 "$last")"
+    printf "    %-22s : %s\n" "Total addresses (/32)" "$total_hosts"
+    printf "    %-22s : %s\n" "Usable hosts" "$usable_hosts"
+    print_separator
+    return 0
+}
+
+# Suggest the first free usable host IP in a configured subnet.
+# Skips dynamic pool ranges, existing reservations, and active leases.
+suggest_next_free_ip() {
+    local subnet_id="$1" clean_tmp subnet_cidr
+    local net pre mask net_int bcast_int first last i ip_str
+    local -a reserved_ips=() leased_ips=() pool_starts=() pool_ends=()
+
+    clean_tmp=$(make_temp_file) || return 1
+    if ! normalize_kea_json "$KEA_CONF" "$clean_tmp"; then
+        rm -f "$clean_tmp"
+        return 1
+    fi
+
+    subnet_cidr=$(jq -r --argjson sid "$subnet_id" '.Dhcp4.subnet4[] | select(.id == $sid) | .subnet // ""' "$clean_tmp")
+    if [ -z "$subnet_cidr" ]; then
+        rm -f "$clean_tmp"
+        log_error "Subnet ID $subnet_id not found."
+        return 1
+    fi
+
+    net="${subnet_cidr%/*}"
+    pre="${subnet_cidr#*/}"
+    mask=$(cidr_to_netmask "$pre") || { rm -f "$clean_tmp"; return 1; }
+    net_int=$(ipv4_to_int "$net") || { rm -f "$clean_tmp"; return 1; }
+    bcast_int=$(( net_int | (~$(ipv4_to_int "$mask") & 0xFFFFFFFF) ))
+    first=$(( net_int + 1 ))
+    last=$(( bcast_int - 1 ))
+
+    # Collect reserved IPs
+    while IFS= read -r rip; do
+        [ -n "$rip" ] && reserved_ips+=("$rip")
+    done < <(jq -r --argjson sid "$subnet_id" '.Dhcp4.subnet4[] | select(.id == $sid) | (.reservations // [])[] | .["ip-address"] // empty' "$clean_tmp")
+
+    # Collect pool ranges
+    while IFS= read -r pool; do
+        [ -z "$pool" ] && continue
+        if [[ "$pool" == *-* ]]; then
+            pool_starts+=("$(ipv4_to_int "$(trim_ws "${pool%-*}")")")
+            pool_ends+=("$(ipv4_to_int "$(trim_ws "${pool#*-}")")")
+        fi
+    done < <(jq -r --argjson sid "$subnet_id" '.Dhcp4.subnet4[] | select(.id == $sid) | (.pools // [])[] | .pool // empty' "$clean_tmp")
+
+    rm -f "$clean_tmp"
+
+    # Collect active leased IPs
+    if [ -f "$LEASE_FILE" ]; then
+        while IFS=$'\t' read -r lip _; do
+            [ -n "$lip" ] && leased_ips+=("$lip")
+        done < <(parse_leases_tsv "active" 2>/dev/null | cut -f1)
+    fi
+
+    local in_pool reserved leased found=0
+    local cap=4096 count=0
+    for (( i=first; i<=last && count < cap; i++, count++ )); do
+        ip_str=$(int_to_ipv4 "$i")
+        in_pool=0
+        if (( ${#pool_starts[@]} > 0 )); then
+            local j
+            for (( j=0; j<${#pool_starts[@]}; j++ )); do
+                if (( i >= pool_starts[j] && i <= pool_ends[j] )); then
+                    in_pool=1
+                    break
+                fi
+            done
+        fi
+        reserved=0
+        for rip in "${reserved_ips[@]+"${reserved_ips[@]}"}"; do
+            if [[ "$rip" == "$ip_str" ]]; then reserved=1; break; fi
+        done
+        leased=0
+        for lip in "${leased_ips[@]+"${leased_ips[@]}"}"; do
+            if [[ "$lip" == "$ip_str" ]]; then leased=1; break; fi
+        done
+        if (( in_pool == 0 && reserved == 0 && leased == 0 )); then
+            printf '%s\n' "$ip_str"
+            found=1
+            break
+        fi
+    done
+
+    if (( found == 0 )); then
+        log_warn "No free out-of-pool IP found within first ${cap} addresses (or subnet exhausted)."
+        return 1
+    fi
+    return 0
+}
+
 # Validates unicast client MAC (accepts aa:bb:cc:dd:ee:ff, aa-bb-cc-dd-ee-ff, aabb.ccdd.eeff)
 # Outputs normalized lowercase colon-separated MAC
 normalize_mac() {
@@ -657,6 +804,48 @@ mutation_mark_changed() {
     return 1
 }
 
+# Kea daemons run unprivileged (Debian: User=_kea, RHEL/SUSE: User=kea), so the
+# config directory must be traversable and the config group-readable by that user.
+# Always (re)assert this: a pre-existing directory with wrong owner/mode is the
+# most common reason kea-dhcp4/6 die with "Permission denied" on startup.
+ensure_kea_config_dir() {
+    local dir="$1" group="${2:-$KEA_GROUP}" mode="750"
+    mkdir -p -- "$dir" || return 1
+    # Shared /etc/kea for both daemons: if their groups ever differ, keep the
+    # directory traversable (o+x, no listing) so neither daemon is locked out;
+    # the config files themselves stay 640 root:<daemon-group>.
+    if [[ "$KEA_GROUP" != "$KEA6_GROUP" ]]; then
+        mode="751"
+    fi
+    chown "root:${group}" -- "$dir" || {
+        log_error "Failed to set owner root:${group} on config directory ${dir}."
+        return 1
+    }
+    chmod "$mode" -- "$dir" || {
+        log_error "Failed to set permissions (${mode}) on config directory ${dir}."
+        return 1
+    }
+    return 0
+}
+
+# Verify the (unprivileged) Kea daemon user can actually read the config.
+# 'kea-dhcp4 -t' run as root passes even for root:root 0600 files, masking this.
+verify_daemon_can_read_config() {
+    local file="$1" user="$2"
+    [ -n "$user" ] && [[ "$user" != "root" ]] || return 0
+    id "$user" >/dev/null 2>&1 || {
+        log_error "Kea service user '${user}' does not exist; install the Kea package first."
+        return 1
+    }
+    if command -v runuser >/dev/null 2>&1; then
+        runuser -u "$user" -- test -r "$file" 2>/dev/null || {
+            log_error "Kea user '${user}' cannot read ${file} (check owner/mode and parent directory)."
+            return 1
+        }
+    fi
+    return 0
+}
+
 make_candidate_file() {
     local target="$1" result_var="$2" dir tmp dir_existed=0
     dir=$(dirname "$target")
@@ -664,12 +853,7 @@ make_candidate_file() {
         log_error "Refusing to stage file inside symlink directory: $dir"
         return 1
     fi
-    [ -d "$dir" ] && dir_existed=1
-    mkdir -p -- "$dir" || return 1
-    if (( dir_existed == 0 )); then
-        chmod 750 -- "$dir" 2>/dev/null || true
-        chown "root:${KEA_GROUP}" -- "$dir" 2>/dev/null || true
-    fi
+    ensure_kea_config_dir "$dir" || return 1
     tmp=$(umask 077 && mktemp "${dir}/.kea-setup.XXXXXX") || return 1
     chmod 600 -- "$tmp" || { rm -f -- "$tmp"; return 1; }
     mutation_register_candidate "$tmp"
@@ -678,17 +862,25 @@ make_candidate_file() {
 
 install_candidate_file() {
     local candidate="$1" target="$2" mark_changed="${3:-1}"
+    local daemon_user="$KEA_USER" daemon_group="$KEA_GROUP"
+    if [[ "$target" == "$KEA6_CONF" ]]; then
+        daemon_user="$KEA6_USER"
+        daemon_group="$KEA6_GROUP"
+    fi
     if [ -L "$target" ]; then
         log_error "Refusing to overwrite symlink target: $target"
         return 1
     fi
-    if [ -f "$target" ]; then
-        chmod --reference="$target" -- "$candidate" 2>/dev/null || chmod 640 -- "$candidate" || return 1
-        chown --reference="$target" -- "$candidate" 2>/dev/null || chown "root:${KEA_GROUP}" -- "$candidate" 2>/dev/null || true
-    else
-        chmod 640 -- "$candidate" || return 1
-        chown "root:${KEA_GROUP}" -- "$candidate" 2>/dev/null || true
-    fi
+    ensure_kea_config_dir "$(dirname "$target")" "$daemon_group" || return 1
+    # Never copy owner/mode from the previous file (--reference): if it was
+    # root:root 0600 the daemon (e.g. _kea) could not read the new config.
+    # Installed config is always root:<daemon-group> 0640, and chown failures
+    # (e.g. group does not exist) must abort instead of installing unreadable.
+    chmod 640 -- "$candidate" || return 1
+    chown "root:${daemon_group}" -- "$candidate" || {
+        log_error "Failed to set group ${daemon_group} on ${candidate}; aborting install."
+        return 1
+    }
     # Enforce least-privilege ceiling: never allow world access or group/other write on config
     chmod go-w,o-rwx -- "$candidate" || return 1
     mv -f -- "$candidate" "$target" || return 1
@@ -696,6 +888,7 @@ install_candidate_file() {
     if [[ "$mark_changed" == "1" ]]; then
         mutation_mark_changed "$target" || true
     fi
+    verify_daemon_can_read_config "$target" "$daemon_user" || return 1
     return 0
 }
 
@@ -897,7 +1090,16 @@ with_mutation_lock() {
 parse_os_release_safe() {
     local os_file="${1:-/etc/os-release}"
     local line key val pretty="" name="" id="" id_like=""
-    [ -r "$os_file" ] && [ -f "$os_file" ] && [ ! -L "$os_file" ] || [ -r "$os_file" ] && [ -f "$os_file" ] || return 1
+    # /etc/os-release is a symlink on many distros (e.g. Ubuntu/Debian/Fedora),
+    # so resolve it rather than rejecting symlinks outright.
+    if [ -L "$os_file" ]; then
+        local resolved
+        resolved=$(readlink -f -- "$os_file" 2>/dev/null) || return 1
+        [ -n "$resolved" ] && [ -r "$resolved" ] && [ -f "$resolved" ] && [ ! -L "$resolved" ] || return 1
+        os_file="$resolved"
+    else
+        [ -r "$os_file" ] && [ -f "$os_file" ] || return 1
+    fi
 
     while IFS= read -r line || [ -n "$line" ]; do
         line=$(trim_ws "$line")
@@ -1037,11 +1239,14 @@ detect_environment() {
 }
 
 detect_kea_service_and_owner() {
+    local kea4_found=0 kea6_found=0
     if command -v systemctl >/dev/null 2>&1; then
         if systemctl list-unit-files --type=service 2>/dev/null | grep -q '^kea-dhcp4-server\.service'; then
             KEA_SVC="kea-dhcp4-server"
+            kea4_found=1
         elif systemctl list-unit-files --type=service 2>/dev/null | grep -q '^kea-dhcp4\.service'; then
             KEA_SVC="kea-dhcp4"
+            kea4_found=1
         fi
     fi
 
@@ -1057,8 +1262,10 @@ detect_kea_service_and_owner() {
     if command -v systemctl >/dev/null 2>&1; then
         if systemctl list-unit-files --type=service 2>/dev/null | grep -q '^kea-dhcp6-server\.service'; then
             KEA6_SVC="kea-dhcp6-server"
+            kea6_found=1
         elif systemctl list-unit-files --type=service 2>/dev/null | grep -q '^kea-dhcp6\.service'; then
             KEA6_SVC="kea-dhcp6"
+            kea6_found=1
         fi
     fi
 
@@ -1070,13 +1277,51 @@ detect_kea_service_and_owner() {
         fi
     fi
 
-    if getent group _kea >/dev/null 2>&1; then
-        KEA_GROUP="_kea"
-    elif getent group kea >/dev/null 2>&1; then
-        KEA_GROUP="kea"
-    else
-        KEA_GROUP="root"
+    resolve_kea_service_owner "$KEA_SVC" KEA_USER KEA_GROUP "$kea4_found"
+    resolve_kea_service_owner "$KEA6_SVC" KEA6_USER KEA6_GROUP "$kea6_found"
+}
+
+# Resolve the user/group a Kea unit actually runs as. The unit is authoritative:
+# Debian sets User=_kea (no Group=, so the user's primary group applies), RHEL/
+# SUSE set User=kea. Falling back to group-only detection (or silently to
+# root:root) made configs and lease dirs unreadable/unwritable by the daemon.
+# $4 = 1 if the unit file exists, 0 if the package is not installed yet.
+resolve_kea_service_owner() {
+    local svc="$1" user_var="$2" group_var="$3" unit_found="${4:-0}"
+    local svc_user="" svc_group="" resolved_user="" resolved_group="" cand
+    if (( unit_found == 1 )) && command -v systemctl >/dev/null 2>&1; then
+        svc_user=$(trim_ws "$(systemctl show "$svc" -p User --value 2>/dev/null || true)")
+        svc_group=$(trim_ws "$(systemctl show "$svc" -p Group --value 2>/dev/null || true)")
     fi
+    if [ -n "$svc_user" ]; then
+        resolved_user="$svc_user"
+    elif (( unit_found == 1 )); then
+        resolved_user="root"
+    else
+        for cand in _kea kea; do
+            if getent passwd "$cand" >/dev/null 2>&1; then
+                resolved_user="$cand"
+                break
+            fi
+        done
+        if [ -z "$resolved_user" ]; then
+            # Not installed yet: keep the expected name; detection re-runs
+            # after install, and ownership helpers hard-fail before then.
+            if [[ "$DISTRO_FAMILY" == "debian" ]]; then
+                resolved_user="_kea"
+            else
+                resolved_user="kea"
+            fi
+        fi
+    fi
+    if [ -n "$svc_group" ]; then
+        resolved_group="$svc_group"
+    elif [[ "$resolved_user" != "root" ]]; then
+        resolved_group=$(id -gn "$resolved_user" 2>/dev/null || true)
+    fi
+    [ -n "$resolved_group" ] || resolved_group="root"
+    printf -v "$user_var" '%s' "$resolved_user"
+    printf -v "$group_var" '%s' "$resolved_group"
 }
 
 install_dependencies() {
@@ -1277,6 +1522,10 @@ validate_kea_config() {
             printf '    %s\n' "$(sanitize_terminal_text "$err_line")" >&2
         done <<< "$err_out"
         return 1
+    fi
+    # Validating the installed file as root masks daemon permission failures.
+    if [[ "$candidate" == "$KEA_CONF" ]]; then
+        verify_daemon_can_read_config "$candidate" "$KEA_USER" || return 1
     fi
     return 0
 }
@@ -1762,42 +2011,71 @@ restart_kea_service() {
 
 # ----------------------------- Transactional Actions --------------------------
 
-prepare_lease_dir() {
-    local lease_dir dir_mode="750"
-    lease_dir=$(dirname "$LEASE_FILE")
+prepare_lease_dir_for() {
+    local lease_file="$1" daemon_user="$2" daemon_group="$3"
+    local lease_dir dir_mode="770"
+    lease_dir=$(dirname "$lease_file")
     if [ -L "$lease_dir" ]; then
         log_error "Security error: lease directory cannot be a symlink ($lease_dir)."
         return 1
     fi
-    if [ -L "$LEASE_FILE" ]; then
-        log_error "Security error: lease file cannot be a symlink ($LEASE_FILE)."
+    if [ -L "$lease_file" ]; then
+        log_error "Security error: lease file cannot be a symlink ($lease_file)."
         return 1
     fi
     mkdir -p -- "$lease_dir" || return 1
-    if [[ "$KEA_GROUP" != "root" ]]; then
-        dir_mode="770"
-    fi
-    chown "root:${KEA_GROUP}" -- "$lease_dir" 2>/dev/null || true
+    [[ "$daemon_user" == "root" ]] && dir_mode="750"
+    chown "${daemon_user}:${daemon_group}" -- "$lease_dir" || {
+        log_error "Failed to set owner ${daemon_user}:${daemon_group} on lease directory: $lease_dir"
+        return 1
+    }
     chmod "$dir_mode" -- "$lease_dir" || {
         log_error "Failed to set permissions ($dir_mode) on lease directory: $lease_dir"
         return 1
     }
-    if [ -f "$LEASE_FILE" ]; then
-        chmod o-rwx -- "$LEASE_FILE" 2>/dev/null || true
+    if [ -e "$lease_file" ]; then
+        chown "${daemon_user}:${daemon_group}" -- "$lease_file" || {
+            log_error "Failed to set owner ${daemon_user}:${daemon_group} on lease file: $lease_file"
+            return 1
+        }
+        chmod 660 -- "$lease_file" || {
+            log_error "Failed to set permissions (660) on lease file: $lease_file"
+            return 1
+        }
+    fi
+    if [ -e "${lease_file}.lock" ] && [ ! -L "${lease_file}.lock" ]; then
+        chown "${daemon_user}:${daemon_group}" -- "${lease_file}.lock" || {
+            log_error "Failed to set owner ${daemon_user}:${daemon_group} on lease lock file: ${lease_file}.lock"
+            return 1
+        }
     fi
     return 0
 }
 
+prepare_lease_dir() {
+    prepare_lease_dir_for "$LEASE_FILE" "$KEA_USER" "$KEA_GROUP"
+}
+
 commit_candidate_tx() {
     local candidate="$1" success_msg="$2"
+    # Stage with the daemon's final owner/mode so it can be validated as that
+    # user (root-run 'kea-dhcp4 -t' would pass even if _kea cannot read it).
+    chmod 640 -- "$candidate" || return 1
+    chown "root:${KEA_GROUP}" -- "$candidate" || {
+        log_error "Failed to set group ${KEA_GROUP} on ${candidate}; aborting."
+        return 1
+    }
     log_info "Validating updated configuration with kea-dhcp4 -t..."
     validate_kea_config "$candidate" || return 1
+    verify_daemon_can_read_config "$candidate" "$KEA_USER" || return 1
     log_success "Configuration syntax is valid."
 
     install_candidate_file "$candidate" "$KEA_CONF" 1 || {
         log_error "Failed to atomically install $KEA_CONF."
         return 1
     }
+
+    prepare_lease_dir || return 1
 
     log_info "Restarting service $KEA_SVC..."
     if ! restart_kea_service; then
@@ -2164,7 +2442,7 @@ select_subnet_id() {
     print_subnets_table || return 1
     echo ""
 
-    local clean_tmp target_id
+    local clean_tmp __sel_target_id
     clean_tmp=$(make_temp_file) || return 1
     if ! normalize_kea_json "$KEA_CONF" "$clean_tmp"; then
         rm -f "$clean_tmp"
@@ -2172,19 +2450,19 @@ select_subnet_id() {
     fi
 
     while true; do
-        safe_read -p "  ${prompt_text}" target_id
-        if is_cancel "$target_id"; then
+        safe_read -p "  ${prompt_text}" __sel_target_id
+        if is_cancel "$__sel_target_id"; then
             rm -f "$clean_tmp"
             log_warn "Cancelled."
             return 1
         fi
-        if [[ "$target_id" =~ ^[0-9]+$ ]] && \
-           jq -e --argjson id "$target_id" 'any(.Dhcp4.subnet4[]?; .id == $id)' "$clean_tmp" >/dev/null 2>&1; then
+        if [[ "$__sel_target_id" =~ ^[0-9]+$ ]] && \
+           jq -e --argjson id "$__sel_target_id" 'any(.Dhcp4.subnet4[]?; .id == $id)' "$clean_tmp" >/dev/null 2>&1; then
             rm -f "$clean_tmp"
-            printf -v "$result_var" '%s' "$target_id"
+            printf -v "$result_var" '%s' "$__sel_target_id"
             return 0
         fi
-        log_error "Subnet ID '$target_id' not found."
+        log_error "Subnet ID '$__sel_target_id' not found."
     done
 }
 
@@ -3755,7 +4033,7 @@ debug_and_validate() {
     print_separator
 
     log_info "OS       : $DISTRO_NAME (Family: $DISTRO_FAMILY, PkgMgr: $PKG_MGR)"
-    log_info "Service  : $KEA_SVC (Group: $KEA_GROUP)"
+    log_info "Service  : $KEA_SVC (User: $KEA_USER, Group: $KEA_GROUP)"
     log_info "Config   : $KEA_CONF"
 
     if [ -f "$KEA_CONF" ]; then
@@ -3800,6 +4078,15 @@ debug_and_validate() {
             log_warn "Lease directory ($lease_dir) is world-accessible (mode $lease_mode); recommended: 770 or 750."
         else
             log_success "LeaseDir : ${lease_dir} (mode ${lease_mode:-unknown})"
+        fi
+    fi
+    if [ -f "$LEASE_FILE" ]; then
+        local lease_owner
+        lease_owner=$(stat -c '%U:%G' -- "$LEASE_FILE" 2>/dev/null || echo "unknown")
+        if [[ "$lease_owner" != "${KEA_USER}:${KEA_GROUP}" ]]; then
+            log_warn "LeaseFile: ${LEASE_FILE} owned by ${lease_owner}; expected ${KEA_USER}:${KEA_GROUP} (daemon cannot write it)."
+        else
+            log_success "LeaseFile: ${LEASE_FILE} (owner ${lease_owner})"
         fi
     fi
     if [ -d "$BACKUP_DIR" ]; then
@@ -5099,6 +5386,9 @@ validate_kea6_config() {
         done <<< "$err_out"
         return 1
     fi
+    if [[ "$candidate" == "$KEA6_CONF" ]]; then
+        verify_daemon_can_read_config "$candidate" "$KEA6_USER" || return 1
+    fi
     return 0
 }
 
@@ -5458,18 +5748,7 @@ restart_kea6_service() {
 }
 
 prepare_lease6_dir() {
-    local lease_dir dir_mode="750"
-    lease_dir=$(dirname "$LEASE6_FILE")
-    if [ -L "$lease_dir" ] || [ -L "$LEASE6_FILE" ]; then
-        log_error "Security error: DHCPv6 lease path or parent cannot be a symlink."
-        return 1
-    fi
-    mkdir -p -- "$lease_dir" || return 1
-    [[ "$KEA_GROUP" != "root" ]] && dir_mode="770"
-    chown "root:${KEA_GROUP}" -- "$lease_dir" 2>/dev/null || true
-    chmod "$dir_mode" -- "$lease_dir" || return 1
-    [ -f "$LEASE6_FILE" ] && chmod o-rwx -- "$LEASE6_FILE" 2>/dev/null || true
-    return 0
+    prepare_lease_dir_for "$LEASE6_FILE" "$KEA6_USER" "$KEA6_GROUP"
 }
 
 snapshot_existing_kea6_conf() {
@@ -5490,14 +5769,22 @@ snapshot_existing_kea6_conf() {
 
 commit_candidate6_tx() {
     local candidate="$1" success_msg="$2"
+    chmod 640 -- "$candidate" || return 1
+    chown "root:${KEA6_GROUP}" -- "$candidate" || {
+        log_error "Failed to set group ${KEA6_GROUP} on ${candidate}; aborting."
+        return 1
+    }
     log_info "Validating updated DHCPv6 configuration with kea-dhcp6 -t..."
     validate_kea6_config "$candidate" || return 1
+    verify_daemon_can_read_config "$candidate" "$KEA6_USER" || return 1
     log_success "DHCPv6 configuration syntax is valid."
 
     install_candidate_file "$candidate" "$KEA6_CONF" 1 || {
         log_error "Failed to atomically install $KEA6_CONF."
         return 1
     }
+
+    prepare_lease6_dir || return 1
 
     log_info "Restarting service $KEA6_SVC..."
     if ! restart_kea6_service; then
@@ -5744,22 +6031,22 @@ select_subnet6_id() {
     print_subnets6_table || return 1
     echo ""
 
-    local clean_tmp target_id
+    local clean_tmp __sel6_target_id
     clean_tmp=$(make_temp_file) || return 1
     normalize_kea_json "$KEA6_CONF" "$clean_tmp" || { rm -f -- "$clean_tmp"; return 1; }
 
     while true; do
-        safe_read -p "  ${prompt_text}" target_id
-        if is_cancel "$target_id"; then
+        safe_read -p "  ${prompt_text}" __sel6_target_id
+        if is_cancel "$__sel6_target_id"; then
             rm -f -- "$clean_tmp"; log_warn "Cancelled."; return 1
         fi
-        if [[ "$target_id" =~ ^[0-9]+$ ]] && \
-           jq -e --argjson id "$target_id" 'any(.Dhcp6.subnet6[]?; .id == $id)' "$clean_tmp" >/dev/null 2>&1; then
+        if [[ "$__sel6_target_id" =~ ^[0-9]+$ ]] && \
+           jq -e --argjson id "$__sel6_target_id" 'any(.Dhcp6.subnet6[]?; .id == $id)' "$clean_tmp" >/dev/null 2>&1; then
             rm -f -- "$clean_tmp"
-            printf -v "$result_var" '%s' "$target_id"
+            printf -v "$result_var" '%s' "$__sel6_target_id"
             return 0
         fi
-        log_error "Subnet6 ID '$target_id' not found."
+        log_error "Subnet6 ID '$__sel6_target_id' not found."
     done
 }
 
@@ -6683,7 +6970,7 @@ debug_and_validate_v6() {
     print_separator
 
     log_info "OS        : $DISTRO_NAME (Family: $DISTRO_FAMILY, PkgMgr: $PKG_MGR)"
-    log_info "Service6  : $KEA6_SVC (Group: $KEA_GROUP)"
+    log_info "Service6  : $KEA6_SVC (User: $KEA6_USER, Group: $KEA6_GROUP)"
     log_info "Config6   : $KEA6_CONF"
 
     if [ -f "$KEA6_CONF" ]; then
@@ -6740,6 +7027,15 @@ debug_and_validate_v6() {
             log_warn "LeaseDir6 : ${lease6_dir} (mode ${lease6_mode}) is world-accessible; recommended: 770 or 750."
         else
             log_success "LeaseDir6 : ${lease6_dir} (mode ${lease6_mode:-unknown})"
+        fi
+    fi
+    if [ -f "$LEASE6_FILE" ]; then
+        local lease6_owner
+        lease6_owner=$(stat -c '%U:%G' -- "$LEASE6_FILE" 2>/dev/null || echo "unknown")
+        if [[ "$lease6_owner" != "${KEA6_USER}:${KEA6_GROUP}" ]]; then
+            log_warn "LeaseFile6: ${LEASE6_FILE} owned by ${lease6_owner}; expected ${KEA6_USER}:${KEA6_GROUP}."
+        else
+            log_success "LeaseFile6: ${LEASE6_FILE} (owner ${lease6_owner})"
         fi
     fi
 
@@ -6932,6 +7228,81 @@ dhcpv6_management_menu() {
     done
 }
 
+# ----------------------------- IP Tools Menu (DHCPv4) -------------------------
+
+ip_tools_menu() {
+    clear
+    while true; do
+        print_banner
+        printf '%s\n' "  ${BOLD}IP Tools & Calculators (DHCPv4)${RESET}"
+        print_separator
+        echo "    1) Subnet Calculator (IP + mask -> network/broadcast/hosts)"
+        echo "    2) Pool Utilization Report"
+        echo "    3) Suggest Next Free IP in a Configured Subnet"
+        echo "    0) Back to Main Menu"
+        print_separator
+
+        safe_read -p "  Select an option [0-3]: " ip_opt
+        case "$ip_opt" in
+            1)
+                clear
+                print_banner
+                printf '%s\n' "  ${BOLD}Subnet Calculator${RESET} ${DIM}(type 'c' to cancel)${RESET}"
+                print_separator
+                local ip mask
+                safe_read -p "  IP address or CIDR (e.g. 192.168.10.5/24): " ip
+                is_cancel "$ip" && { pause_and_clear "Press [Enter] to return..."; continue; }
+                ip=$(trim_ws "$ip")
+                if [[ "$ip" == */* ]]; then
+                    mask="${ip#*/}"
+                    ip="${ip%/*}"
+                    calc_ipv4_subnet "$ip" "/$mask" || true
+                else
+                    safe_read -p "  Netmask or CIDR prefix (e.g. /24 or 255.255.255.0): " mask
+                    is_cancel "$mask" && { pause_and_clear "Press [Enter] to return..."; continue; }
+                    mask=$(trim_ws "$mask")
+                    [ -z "$mask" ] && mask="/24"
+                    calc_ipv4_subnet "$ip" "$mask" || true
+                fi
+                pause_and_clear "Press [Enter] to return to IP Tools..."
+                ;;
+            2)
+                clear
+                print_banner
+                printf '%s\n' "  ${BOLD}DHCPv4 Pool Utilization Report${RESET}"
+                print_separator
+                print_pool_utilization || true
+                pause_and_clear "Press [Enter] to return to IP Tools..."
+                ;;
+            3)
+                clear
+                print_banner
+                printf '%s\n' "  ${BOLD}Suggest Next Free IP${RESET} ${DIM}(type 'c' to cancel)${RESET}"
+                print_separator
+                ensure_runtime_tools || { pause_and_clear "Press [Enter] to return..."; continue; }
+                local sid
+                if select_subnet_id sid "Select Subnet ID (or 'c' to cancel): "; then
+                    echo ""
+                    local suggested
+                    if suggested=$(suggest_next_free_ip "$sid"); then
+                        log_success "Suggested next free out-of-pool IP in Subnet ID ${sid}: ${BOLD}${suggested}${RESET}"
+                    fi
+                fi
+                pause_and_clear "Press [Enter] to return to IP Tools..."
+                ;;
+            0|b|back|c|cancel|q)
+                clear
+                return 0
+                ;;
+            *)
+                log_error "Invalid option."
+                sleep 1
+                clear
+                ;;
+        esac
+    done
+}
+
 # ----------------------------- Main Menu Loop ---------------------------------
 
 main_menu() {
@@ -6962,10 +7333,11 @@ main_menu() {
         echo "    8) DHCPv4 Service Management (Start / Stop / Restart / Reload / Enable / Disable)"
         echo "    9) DHCPv4 Firewall Management (Check & Configure UDP 67)"
         echo "   10) Manage DHCPv6 (Subnets, IA_PD, Reservations, Leases, Firewall, Service & Audit)"
+        echo "   11) IP Tools & Calculators (Subnet / Pool / Next-Free IP)"
         echo "    0) Exit"
         print_separator
 
-        safe_read -p "  Select an option [0-10]: " opt
+        safe_read -p "  Select an option [0-11]: " opt
         case "$opt" in
             1) install_dependencies; pause_and_clear "Press [Enter] to return to the main menu..." ;;
             2) subnet_management_menu ;;
@@ -6977,6 +7349,7 @@ main_menu() {
             8) service_management_menu ;;
             9) firewall_management_menu ;;
             10) dhcpv6_management_menu ;;
+            11) ip_tools_menu ;;
             0|q|quit|exit)
                 echo ""
                 log_info "Goodbye!"
