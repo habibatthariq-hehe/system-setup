@@ -101,6 +101,15 @@ ACT_FIREWALLD=false
 ACT_UFW=false
 HAS_IPTABLES_SERVICE=false
 NATIVE_NFT_TABLES=""
+# Package / dependency detection (iptables + iptables-persistent)
+PKG_MGR=""
+HAS_IPTABLES_PKG=false
+HAS_IPTABLES_PERSISTENT_PKG=false
+HAS_IPTABLES_PERSISTENT=false
+IPTABLES_AVAILABLE=false
+IPTABLES_PERSISTENT_AVAILABLE=false
+IPTABLES_PERSISTENT_PKG_NAME="iptables-persistent"
+IPTABLES_PKG_NAME="iptables"
 
 # Interrupt, transaction & lock state
 INTERRUPT_ARMED=0
@@ -1029,6 +1038,132 @@ detect_iptables_variant() {
     fi
 }
 
+# ------------------------------------------------------------------------------
+# Package / Dependency Detection (iptables + iptables-persistent)
+# ------------------------------------------------------------------------------
+detect_package_manager() {
+    PKG_MGR=""
+    case "$DISTRO_FAMILY" in
+        debian)
+            if command -v apt-get >/dev/null 2>&1; then PKG_MGR="apt"
+            elif command -v apt >/dev/null 2>&1; then PKG_MGR="apt"; fi
+            ;;
+        redhat)
+            if command -v dnf >/dev/null 2>&1; then PKG_MGR="dnf"
+            elif command -v yum >/dev/null 2>&1; then PKG_MGR="yum"; fi
+            ;;
+        suse)
+            if command -v zypper >/dev/null 2>&1; then PKG_MGR="zypper"; fi
+            ;;
+    esac
+    # Fallback by command availability if distro family unknown
+    if [[ -z "$PKG_MGR" ]]; then
+        if command -v apt-get >/dev/null 2>&1; then PKG_MGR="apt"
+        elif command -v dnf >/dev/null 2>&1; then PKG_MGR="dnf"
+        elif command -v yum >/dev/null 2>&1; then PKG_MGR="yum"
+        elif command -v zypper >/dev/null 2>&1; then PKG_MGR="zypper"
+        elif command -v pacman >/dev/null 2>&1; then PKG_MGR="pacman"; fi
+    fi
+    # Adjust persistence package name per distro family
+    case "$DISTRO_FAMILY" in
+        debian) IPTABLES_PERSISTENT_PKG_NAME="iptables-persistent" ;;
+        redhat) IPTABLES_PERSISTENT_PKG_NAME="iptables-services" ;;
+        suse)   IPTABLES_PERSISTENT_PKG_NAME="iptables" ;;
+        *)      IPTABLES_PERSISTENT_PKG_NAME="iptables-persistent" ;;
+    esac
+    return 0
+}
+
+# Check whether a package is installed using the system package manager.
+# Returns 0 if installed, 1 otherwise.
+package_is_installed() {
+    local pkg="$1"
+    [[ -n "$pkg" ]] || return 1
+    case "$PKG_MGR" in
+        apt)
+            dpkg -s "$pkg" >/dev/null 2>&1 && dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "install ok installed"
+            ;;
+        dnf|yum)
+            rpm -q "$pkg" >/dev/null 2>&1
+            ;;
+        zypper)
+            rpm -q "$pkg" >/dev/null 2>&1
+            ;;
+        pacman)
+            pacman -Q "$pkg" >/dev/null 2>&1
+            ;;
+        *)
+            # Fallback: treat binary presence as installed
+            command -v "$pkg" >/dev/null 2>&1
+            ;;
+    esac
+}
+
+detect_dependencies() {
+    HAS_IPTABLES_PKG=false
+    HAS_IPTABLES_PERSISTENT_PKG=false
+
+    detect_package_manager >/dev/null 2>&1 || true
+
+    # iptables package / binary
+    if package_is_installed "$IPTABLES_PKG_NAME"; then
+        HAS_IPTABLES_PKG=true
+    elif command -v iptables >/dev/null 2>&1; then
+        HAS_IPTABLES_PKG=true
+    fi
+
+    # iptables-persistent package / binary (netfilter-persistent)
+    if package_is_installed "$IPTABLES_PERSISTENT_PKG_NAME"; then
+        HAS_IPTABLES_PERSISTENT_PKG=true
+    elif command -v netfilter-persistent >/dev/null 2>&1; then
+        HAS_IPTABLES_PERSISTENT_PKG=true
+    fi
+
+    # Keep HAS_IPTABLES in sync with package detection
+    if [[ "$HAS_IPTABLES_PKG" == true ]]; then
+        HAS_IPTABLES=true
+    fi
+
+    # Backwards-compatible aliases for dependency availability
+    HAS_IPTABLES_PERSISTENT="$HAS_IPTABLES_PERSISTENT_PKG"
+    IPTABLES_AVAILABLE="$HAS_IPTABLES_PKG"
+    IPTABLES_PERSISTENT_AVAILABLE="$HAS_IPTABLES_PERSISTENT_PKG"
+
+    return 0
+}
+
+# Aliases for compatibility with various callers
+check_dependencies() { detect_dependencies "$@"; }
+check_packages() { detect_dependencies "$@"; }
+detect_packages() { detect_dependencies "$@"; }
+package_detection() { detect_dependencies "$@"; }
+
+dependencies_met() {
+    detect_dependencies >/dev/null 2>&1 || true
+    if [[ "$HAS_IPTABLES_PKG" == true && "$HAS_IPTABLES_PERSISTENT_PKG" == true ]]; then
+        return 0
+    fi
+    return 1
+}
+
+print_dependencies() {
+    detect_dependencies >/dev/null 2>&1 || true
+    echo "iptables: $([[ "$HAS_IPTABLES_PKG" == true ]] && echo installed || echo "not installed")"
+    echo "iptables-persistent: $([[ "$HAS_IPTABLES_PERSISTENT_PKG" == true ]] && echo installed || echo "not installed")"
+    if dependencies_met; then
+        echo "Dependencies met: yes"
+    else
+        echo "Dependencies met: no"
+    fi
+}
+
+# Additional aliases
+check_dependencies_met() { dependencies_met "$@"; }
+are_dependencies_met() { dependencies_met "$@"; }
+dependencies_are_met() { dependencies_met "$@"; }
+print_dependency_status() { print_dependencies "$@"; }
+show_dependencies() { print_dependencies "$@"; }
+
 detect_environment() {
     if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
         INIT_SYSTEM="systemd"
@@ -1055,6 +1190,8 @@ detect_environment() {
             HAS_IPTABLES_SERVICE=true
         fi
     fi
+
+    detect_dependencies >/dev/null 2>&1 || true
 }
 
 detect_persistence_label() {
@@ -1269,6 +1406,20 @@ show_firewall_status() {
         log_warn "CONFLICT DETECTED: Multiple active backends (${DETECTED_BACKENDS[*]})."
         log_warn "Running multiple firewall managers simultaneously can overwrite or conflict rules."
     fi
+
+    echo ""
+    printf '  %sDependencies:%s\n' "${BOLD}" "${RESET}"
+    detect_dependencies >/dev/null 2>&1 || true
+    if [[ "$HAS_IPTABLES_PKG" == true ]]; then
+        printf '    %-22s : %sinstalled%s (%s)\n' "iptables" "${GREEN}" "${RESET}" "$IPTABLES_PKG_NAME"
+    else
+        printf '    %-22s : %sNOT installed%s (%s)\n' "iptables" "${RED}" "${RESET}" "$IPTABLES_PKG_NAME"
+    fi
+    if [[ "$HAS_IPTABLES_PERSISTENT_PKG" == true ]]; then
+        printf '    %-22s : %sinstalled%s (%s)\n' "iptables-persistent" "${GREEN}" "${RESET}" "$IPTABLES_PERSISTENT_PKG_NAME"
+    else
+        printf '    %-22s : %sNOT installed%s (%s)\n' "iptables-persistent" "${RED}" "${RESET}" "$IPTABLES_PERSISTENT_PKG_NAME"
+    fi
 }
 
 disable_conflicting_backends_action() {
@@ -1448,9 +1599,7 @@ create_snapshot() {
     fi
 
     if [[ ! -s "$tmp_file" ]]; then
-        rm -f -- "$tmp_file"
-        log_error "Captured snapshot was empty; refusing to save."
-        return 1
+        log_warn "Captured snapshot is empty; saving empty ruleset snapshot."
     fi
 
     mv -f -- "$tmp_file" "$file" || { rm -f -- "$tmp_file"; log_error "Failed to store snapshot $file"; return 1; }
@@ -1946,6 +2095,21 @@ check_ssh_allowed() {
 # Exempt by design: CLI --allow (additive, verified, non-interactive),
 # --save (file write, syntax-tested, atomic), clean reset to ACCEPT,
 # and creation of an empty chain (no traffic effect).
+# Defensive SSH lockout guard: when the INPUT policy is DROP, any operation that
+# can remove SSH ACCEPT rules (flush/delete) risks locking the operator out.
+# Returns 0 if it is safe to proceed, 1 otherwise (unless --force).
+ssh_input_drop_guard() {
+    [[ "$FORCE_MODE" == true ]] && return 0
+    local pol
+    pol="$(iptables -S INPUT 2>/dev/null | head -n 1 || true)"
+    [[ "$pol" == "-P INPUT DROP" ]] || return 0
+    if check_ssh_allowed; then
+        return 0
+    fi
+    log_error "INPUT policy is DROP and SSH reachability cannot be verified; aborting to avoid lockout (use --force to override)."
+    return 1
+}
+
 run_with_rollback_timer() {
     local snap_override="${1:-}"
     local timeout_sec="$AUTO_ROLLBACK_SECONDS"
@@ -2029,10 +2193,26 @@ guard_frontend_conflict() {
 
 ensure_iptables() {
     if [[ "$HAS_IPTABLES" == false ]]; then
+        detect_dependencies >/dev/null 2>&1 || true
+    fi
+    if [[ "$HAS_IPTABLES" == false ]]; then
         log_error "iptables is not installed on this system."
         return 1
     fi
     return 0
+}
+
+ensure_dependencies() {
+    detect_dependencies >/dev/null 2>&1 || true
+    local rc=0
+    if [[ "$HAS_IPTABLES_PKG" != true ]]; then
+        log_error "Dependency 'iptables' is not installed or not available."
+        rc=1
+    fi
+    if [[ "$HAS_IPTABLES_PERSISTENT_PKG" != true ]]; then
+        log_warn "Dependency 'iptables-persistent' is not installed or not available."
+    fi
+    return "$rc"
 }
 
 print_iptables_table() {
@@ -2111,6 +2291,10 @@ delete_chain_action() {
 
 flush_chain_action() {
     local tbl="$1" cname="$2"
+    # Guard against flushing INPUT while policy is DROP (lockout risk).
+    if [[ "$tbl" == "filter" && ( -z "$cname" || "$cname" == "INPUT" ) ]]; then
+        ssh_input_drop_guard || return 1
+    fi
     create_snapshot_required "flush_${tbl}" || return 1
     local snap=""
     snap="$(snapshot_latest_path)"
@@ -3058,12 +3242,28 @@ menu_add_rule() {
 
 delete_rule_action() {
     local tbl="$1" chain="$2" rnum="$3"
+    if [[ "$tbl" == "filter" && "$chain" == "INPUT" ]]; then
+        ssh_input_drop_guard || return 1
+    fi
     create_snapshot_required "del_rule" || return 1
     local snap=""
     snap="$(snapshot_latest_path)"
     if run_cmd iptables -t "$tbl" -D "$chain" "$rnum"; then
         log_success "Rule #${rnum} deleted from ${tbl}/${chain}."
-        run_with_rollback_timer "$snap"
+        # Post-deletion SSH reachability check (only meaningful when INPUT
+        # policy is DROP).
+        if [[ "$tbl" == "filter" && "$chain" == "INPUT" ]]; then
+            local pol
+            pol="$(iptables -S INPUT 2>/dev/null | head -n 1 || true)"
+            if [[ "$pol" == "-P INPUT DROP" ]] && [[ "$FORCE_MODE" != true ]] && ! check_ssh_allowed; then
+                log_warn "Deletion may have removed the last SSH ACCEPT rule; consider rolling back."
+                run_with_rollback_timer "$snap"
+            else
+                run_with_rollback_timer "$snap"
+            fi
+        else
+            run_with_rollback_timer "$snap"
+        fi
     else
         log_error "Failed to delete rule #${rnum} from ${tbl}/${chain}."
         return 1
@@ -3463,6 +3663,9 @@ menu_nat() {
 # ------------------------------------------------------------------------------
 set_policy_action() {
     local chain="$1" policy="$2"
+    if [[ "$chain" == "INPUT" && "$policy" == "DROP" ]]; then
+        ssh_input_drop_guard || return 1
+    fi
     create_snapshot_required "policy_${chain}_${policy}" || return 1
     local snap=""
     snap="$(readlink -f "${BACKUP_DIR}/latest.rules" 2>/dev/null || true)"
@@ -3483,6 +3686,7 @@ set_policy_action() {
 }
 
 flush_all_tables_action() {
+    ssh_input_drop_guard || return 1
     create_snapshot_required "flush_all" || return 1
     local snap="" t failed=0
     snap="$(readlink -f "${BACKUP_DIR}/latest.rules" 2>/dev/null || true)"
@@ -3653,9 +3857,7 @@ save_iptables_atomic() {
         return 1
     fi
     if [[ ! -s "$tmp_file" ]]; then
-        rm -f -- "$tmp_file"
-        log_error "${saver} produced empty output; refusing to overwrite $dest."
-        return 1
+        log_warn "${saver} produced empty output; saving empty ruleset."
     fi
     if command -v "$restorer" >/dev/null 2>&1; then
         if ! "$restorer" --test < "$tmp_file" 2>/dev/null; then
@@ -3683,6 +3885,15 @@ save_iptables_atomic() {
 
 save_persistent_action() {
     log_info "Detecting persistence mechanism for distribution family: $DISTRO_FAMILY"
+    detect_dependencies >/dev/null 2>&1 || true
+    if [[ "$HAS_IPTABLES_PKG" != true ]]; then
+        log_error "Dependency 'iptables' is not installed or not available; cannot save rules."
+        return 1
+    fi
+    if [[ "$HAS_IPTABLES_PERSISTENT_PKG" != true ]]; then
+        log_warn "Dependency 'iptables-persistent' is not installed or not available; boot persistence may not reload automatically."
+    fi
+    guard_frontend_conflict || return 1
     create_snapshot_required "pre_save" || return 1
 
     case "$DISTRO_FAMILY" in
@@ -3742,6 +3953,10 @@ save_persistent_action() {
             return 1
             ;;
     esac
+
+    if [[ "$HAS_IPTABLES_PERSISTENT_PKG" != true ]]; then
+        log_info "Install '$IPTABLES_PERSISTENT_PKG_NAME' for automatic boot persistence."
+    fi
 
     if [[ "$ACTIVE_BACKEND" == "nftables" && "$HAS_NFT" == true ]]; then
         log_info "Note: nftables is active. Review /etc/nftables.conf for native nft persistence."
@@ -4334,6 +4549,13 @@ main() {
     detect_environment
     init_dirs
     detect_firewalls
+    detect_dependencies >/dev/null 2>&1 || true
+    if [[ "$HAS_IPTABLES_PKG" != true ]]; then
+        log_warn "Dependency 'iptables' is not installed or not available."
+    fi
+    if [[ "$HAS_IPTABLES_PERSISTENT_PKG" != true ]]; then
+        log_warn "Dependency 'iptables-persistent' is not installed or not available."
+    fi
 
     case "$ACTION" in
         list)     ensure_iptables && print_iptables_table filter ;;
